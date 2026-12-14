@@ -159,7 +159,21 @@ public final class StunDetector {
       return result;
    }
 
+   /**
+    * 实验室开关：禁 LAN 直连。同网段也返回 false，逼流程走公网 UDP 打洞。
+    * 只为在单网段环境里复现"跨 NAT 打洞"，生产构建不调用。
+    */
+   private static volatile boolean labDisableLan = false;
+
+   public static void labDisableLan() {
+      labDisableLan = true;
+   }
+
    public static boolean isSameLan(String hostLocalIp) {
+      if (labDisableLan) {
+         VoxLinkMod.LOGGER.info("[StunDetector] LAB: LAN disabled, hostIp={}", hostLocalIp);
+         return false;
+      }
       String myLocalIp = getLocalIpAddress();
       if (myLocalIp != null && hostLocalIp != null) {
          try {

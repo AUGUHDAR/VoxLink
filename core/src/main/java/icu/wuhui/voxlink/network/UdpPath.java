@@ -21,6 +21,37 @@ public class UdpPath {
    public volatile long rxCount = 0L;
    public volatile long lastRxMs = 0L;
 
+   // 切换判据: 只认数据面与探活
+   public volatile long lastDataRxMs = 0L;
+   public volatile long lastProbeAckMs = 0L;
+   public volatile long lastProbeRxMs = 0L;
+   public volatile long lastProbeSentMs = 0L;
+   public volatile long probeNonce = 0L;
+   public volatile long probeNoncePrev = 0L;
+   /** 最近若干 nonce: 慢链路(单向≥1s)的 ACK 可能在窗口外到达, 只认前两个会永久漏计。 */
+   private final long[] probeNonceRing = new long[8];
+   private int probeNonceCursor = 0;
+
+   public synchronized void rememberProbeNonce(long nonce) {
+      this.probeNoncePrev = this.probeNonce;
+      this.probeNonce = nonce;
+      this.probeNonceRing[this.probeNonceCursor] = nonce;
+      this.probeNonceCursor = (this.probeNonceCursor + 1) % this.probeNonceRing.length;
+   }
+
+   public synchronized boolean isRecentProbeNonce(long nonce) {
+      if (nonce == this.probeNonce || nonce == this.probeNoncePrev) {
+         return true;
+      }
+      for (long n : this.probeNonceRing) {
+         if (n != 0L && n == nonce) {
+            return true;
+         }
+      }
+      return false;
+   }
+   public volatile long probeAckCount = 0L;
+
    public UdpPath(DatagramSocket socket, InetSocketAddress remoteAddress, Codec codec) {
       this.socket = socket;
       this.remoteAddress = remoteAddress;

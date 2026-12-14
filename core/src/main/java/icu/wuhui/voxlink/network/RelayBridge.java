@@ -82,13 +82,31 @@ public class RelayBridge {
     * 任一方向读到 EOF/抛错即停止整个会话并关闭双腿；重复 key 静默忽略。
     */
    public void startRelay(String relayKey, String peerAId, String peerBId, RelayLeg legA, RelayLeg legB) {
+      startRelay(relayKey, peerAId, peerBId, legA, legB, null);
+   }
+
+   /** 带会话结束回调：会话收尾时回调一次（候选者据此归还 mux 通道号）。 */
+   public void startRelay(String relayKey, String peerAId, String peerBId, RelayLeg legA, RelayLeg legB,
+                          Runnable onClosed) {
       if (relayKey == null || legA == null || legB == null || legA == legB) {
          LOGGER.warn("[Relay] Reject invalid relay session: {}", relayKey);
          return;
       }
-      RelayBridge.RelaySession session = new RelayBridge.RelaySession(this, relayKey, peerAId, peerBId, legA, legB);
+      RelayBridge.RelaySession session = new RelayBridge.RelaySession(this, relayKey, peerAId, peerBId, legA, legB, onClosed);
       if (this.activeRelays.putIfAbsent(relayKey, session) != null) {
          LOGGER.info("[Relay] Relay session already exists: {}", relayKey);
+         // 这一对腿没进转发：必须就地收尾，否则 socket/子通道无人关闭
+         try {
+            legA.close();
+         } catch (Exception ignored) {
+         }
+         try {
+            legB.close();
+         } catch (Exception ignored) {
+         }
+         if (onClosed != null) {
+            onClosed.run();
+         }
       } else {
          session.startForwarding();
          LOGGER.info("[Relay] Relay started: {} (A={}, B={})", relayKey, peerAId, peerBId);
@@ -129,17 +147,20 @@ public class RelayBridge {
       final String peerBId;
       final RelayLeg legA;
       final RelayLeg legB;
+      final Runnable onClosed;
       final AtomicBoolean forwarding = new AtomicBoolean(true);
       Thread threadAB;
       Thread threadBA;
 
-      RelaySession(RelayBridge owner, String key, String peerAId, String peerBId, RelayLeg legA, RelayLeg legB) {
+      RelaySession(RelayBridge owner, String key, String peerAId, String peerBId, RelayLeg legA, RelayLeg legB,
+                   Runnable onClosed) {
          this.owner = owner;
          this.key = key;
          this.peerAId = peerAId;
          this.peerBId = peerBId;
          this.legA = legA;
          this.legB = legB;
+         this.onClosed = onClosed;
       }
 
       void startForwarding() {
@@ -213,6 +234,13 @@ public class RelayBridge {
 
             if (RelayBridge.getInstance(null) != null) {
                this.owner.activeRelays.remove(this.key);
+            }
+            // 会话收尾回调（归还候选者侧的 mux 通道号）
+            if (this.onClosed != null) {
+               try {
+                  this.onClosed.run();
+               } catch (Exception ignored) {
+               }
             }
          }
 

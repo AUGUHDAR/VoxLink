@@ -411,6 +411,9 @@ public final class TransportBridgeRegistry {
       // 自动中继换道分支：旧道验证死后新道传输到达——热切换承载而非新建桥，
       // 本地桥/MC TCP 不动，重放上行日志，MC 服务器侧看到一条完整全新握手
       if (cm.tryCarrierSwap(state, transport)) {
+         // 换道成功 = 这条新道正在承载会话，前台打洞可以收工。
+         // 但若这条新道本身来自后台打洞（GoldenPunch 胜出），GoldenPunch 自己会收尾，
+         // 这里统一走"停打洞"是安全的：新道已经接手，打洞已无意义。
          cm.stopAllPunchingAfterHostBridge();
          cm.connectionCycleActive.set(false);
          return;
@@ -430,7 +433,23 @@ public final class TransportBridgeRegistry {
 
 
 
-            cm.stopAllPunchingAfterHostBridge();
+            // 中继/直连桥建立后是否终止前台打洞：
+            //  - 直连桥（非中继）：打洞目的已达成，停。
+            //  - 中继桥：中继和打洞不冲突，谁先谁上都行；中继建好不代表直连无望，
+            //    停掉打洞等于放弃"直连胜出后热切升级"这条更快更省的路。
+            //    所以这里只保留打洞（keepPunchingAfterRelayBridge 只换闸门不杀 puncher）。
+            //
+            // 注意：**不要**在这里 GoldenPunch.start()。
+            // GoldenPunch 是 TURN 路径的专属配套（TurnCarrier.startTurnBgMonitor 里启动），
+            // 它的 3~6min 阶段动作是"找玩家中继做热备"——玩家中继已经连着的时候，
+            // 再去找另一个玩家中继当备胎既重复又白占房间资源。
+            // 玩家中继路径只需要"继续打洞等直连"这一件事，保持打洞器活着就够了。
+            boolean viaRelay = state.roomInfo.isUsingRelay() || cm.isTurnActive();
+            if (viaRelay) {
+               UdpPunchEngine.keepPunchingAfterRelayBridge(cm);
+            } else {
+               cm.stopAllPunchingAfterHostBridge();
+            }
 
             cm.connectionCycleActive.set(false);
 
@@ -442,8 +461,8 @@ public final class TransportBridgeRegistry {
 
             ConnectionHelper.connectToServer(localPort, state.roomInfo);
 
-            // 中继模式：起连接期上行日志（换道重放用）+ 25s 真连接验证窗
-            if (state.roomInfo.isUsingRelay() || cm.isTurnActive()) {
+            // 中继模式：起连接期上行日志（换道重放用）+ 真连接验证窗（只在见到下行后盯停滞）
+            if (viaRelay) {
                P2PBridge.startJoinerJournal();
                cm.armRelayVerifyWatchdog(state, cm.isTurnActive());
             }

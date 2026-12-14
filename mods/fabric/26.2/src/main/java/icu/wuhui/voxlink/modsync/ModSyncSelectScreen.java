@@ -44,6 +44,8 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
    private Button downloadBtn;
    private Button joinBtn;
    private Button backBtn;
+   private Button skipBtn;
+   private Button skipFileBtn;
    private Button cancelBtn;
    private Button prevBtn;
    private Button nextBtn;
@@ -52,6 +54,8 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
    private Button copiedBtn = null;
    private boolean resolveStarted = false;
    private volatile boolean resolving = false;
+   /** 本次实际下载队列（已检索到的 + 玩家确认后包含的未识别项）。 */
+   private List<ModSyncEntry> activeQueue = new ArrayList<>();
    /** MR 有项目但无本端兼容版本的条目（版本不匹配组）。 */
    private final List<ModSyncEntry> incompatibleEntries = new ArrayList<>();
    /** 下载期间到达的回流结果 {原条目, 解析条目, bucket}：回到 SELECTING 时补入。 */
@@ -72,6 +76,20 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
    private String statusText = "";
    private int statusColor = VoxLinkColors.MUTED;
    private final java.util.Set<Integer> succeededIdx = new java.util.HashSet<>();
+   /** 未识别模组风险确认是否已 armed（两段式确认，防误点）。 */
+   private boolean unverifiedArmed = false;
+   private long unverifiedArmedAt = 0L;
+   /** 确认窗口：3 秒内再点才真正执行。 */
+   private static final long CONFIRM_WINDOW_MS = 3000L;
+   /** 单文件耗时超过该值，弹窗让玩家决定是否跳过（用户要求：时长交玩家决策）。 */
+   private static final long SLOW_FILE_PROMPT_MS = 90000L;
+   /** 玩家已选择跳过的文件名。 */
+   private final java.util.Set<String> userSkipped = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+   /** 正在等待玩家决策的文件名（非空时下载循环暂停该文件）。 */
+   private volatile String pendingDecisionFile = "";
+   private long pendingDecisionSince = 0L;
+   private volatile boolean pendingDecisionSkip = false;
+   private volatile boolean pendingDecisionDone = false;
 
    public ModSyncSelectScreen(
       String roomCode,
@@ -135,7 +153,10 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
       }
 
       if (!this.manualEntries.isEmpty()) {
-         this.lines.add(new Object[]{0, Component.translatable("voxlink.modsync.notfound_header", this.manualEntries.size()).getString()});
+         // 未识别模组：MR/CF 都认不到 → 内容无人审核，只能房主直传。必须先告知风险。
+         this.lines.add(new Object[]{0, Component.translatable(
+            "voxlink.modsync.unverified_header", this.manualEntries.size()).getString()});
+         this.lines.add(new Object[]{1, Component.translatable("voxlink.modsync.unverified_risk").getString()});
          for (ModSyncEntry e : this.manualEntries) {
             this.addEntryCard(e);
          }
@@ -211,28 +232,52 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
          }
 
          int by = this.height - 54;
-         // 无可下载项（仅版本不一致/仅提示）时不给下载按钮，避免玩家对着空列表点"下载"
+         // 可下载 = MR/CF 认到的；未识别 = 只能房主直传（无审核来源）
          boolean hasDownloads = !this.downloadable.isEmpty();
-         if (hasDownloads) {
+         boolean hasUnverified = !this.manualEntries.isEmpty();
+         if (hasDownloads || hasUnverified) {
             long selBytes = 0L;
             for (ModSyncEntry e : this.downloadable) {
                selBytes += e.size;
             }
 
-            this.downloadBtn = Button
-               .builder(
-                  Component.translatable(
-                     "voxlink.modsync.download_mods",
-                     this.downloadable.size(),
-                     humanSize(selBytes)
-                  ),
-                  b -> this.startDownload()
-               )
-               .bounds(centerX - 130, by, 128, 20).build();
-            this.addRenderableWidget(this.downloadBtn);
+            // 左键：仅下载已检索到的（安全路径，不含未识别）
+            if (hasDownloads) {
+               this.downloadBtn = Button
+                  .builder(
+                     Component.translatable(
+                        "voxlink.modsync.download_known_only",
+                        this.downloadable.size()
+                     ),
+                     b -> this.startDownload(false)
+                  )
+                  .bounds(centerX - 130, by, 128, 20).build();
+               this.addRenderableWidget(this.downloadBtn);
+            }
+
+            // 右键：下载全部（含未识别），必须两段式确认
+            if (hasDownloads || hasUnverified) {
+               String allKey = hasUnverified
+                  ? "voxlink.modsync.download_all_unverified"
+                  : "voxlink.modsync.download_mods";
+               Component allLabel = hasUnverified
+                  ? Component.translatable(allKey, this.downloadable.size(), this.manualEntries.size())
+                  : Component.translatable(allKey, this.downloadable.size(), humanSize(selBytes));
+               this.joinBtn = Button
+                  .builder(allLabel, b -> this.onDownloadAllClicked(hasUnverified))
+                  .bounds(hasDownloads ? centerX + 2 : centerX - 130, by, 128, 20).build();
+               this.addRenderableWidget(this.joinBtn);
+            }
          }
 
-         this.joinBtn = Button
+         // 返回键：玩家主动不下载、直接回大厅。
+         // 「直接加入（跳过检查）」保留在第二行，避免玩家没有退路。
+         this.backBtn = Button
+            .builder(Component.translatable("voxlink.modsync.back"), b -> this.onCancel.run())
+            .bounds(centerX - 130, by + 24, 128, 20).build();
+         this.addRenderableWidget(this.backBtn);
+
+         this.skipBtn = Button
             .builder(
                Component.translatable(
                   this.versionDiff.isEmpty() ? "voxlink.modsync.join_directly" : "voxlink.modsync.join_anyway"
@@ -242,12 +287,8 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
                   this.onProceed.run();
                }
             )
-            .bounds(hasDownloads ? centerX + 2 : centerX - 65, by, hasDownloads ? 128 : 130, 20).build();
-         this.addRenderableWidget(this.joinBtn);
-         this.backBtn = Button
-            .builder(Component.translatable("voxlink.modsync.back"), b -> this.onCancel.run())
-            .bounds(centerX - 65, by + 24, 130, 20).build();
-         this.addRenderableWidget(this.backBtn);
+            .bounds(centerX + 2, by + 24, 128, 20).build();
+         this.addRenderableWidget(this.skipBtn);
       } else {
          this.cancelBtn = Button
             .builder(Component.translatable("voxlink.modsync.cancel_download"), b -> {
@@ -286,19 +327,53 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
       }
    }
 
+   /** 「下载全部」点击：含未识别项时必须两段式确认（3 秒内再点一次）。 */
+   private void onDownloadAllClicked(boolean hasUnverified) {
+      if (hasUnverified) {
+         long now = System.currentTimeMillis();
+         if (!this.unverifiedArmed || now - this.unverifiedArmedAt > CONFIRM_WINDOW_MS) {
+            this.unverifiedArmed = true;
+            this.unverifiedArmedAt = now;
+            if (this.joinBtn != null) {
+               this.joinBtn.setMessage(Component.translatable("voxlink.modsync.confirm_unverified"));
+            }
+
+            return;
+         }
+      }
+
+      this.unverifiedArmed = false;
+      this.startDownload(true);
+   }
+
    private void startDownload() {
+      startDownload(false);
+   }
+
+   /**
+    * @param includeUnverified 是否把「MR/CF 都认不到」的模组也加入下载队列。
+    *                          false = 仅下载已检索到的（安全路径）。
+    */
+   private void startDownload(boolean includeUnverified) {
       if (this.state == State.DOWNLOADING) {
          return;
       }
 
       this.state = State.DOWNLOADING;
       this.downloadAbort = false;
-      this.totalFiles = this.downloadable.size();
       this.doneFiles = 0;
       this.bytesDone = 0L;
       this.startMs = System.currentTimeMillis();
+
+      // 本次下载的实际队列：已检索到的 + （可选）未识别
+      this.activeQueue = new ArrayList<>(this.downloadable);
+      if (includeUnverified) {
+         this.activeQueue.addAll(this.manualEntries);
+      }
+
+      this.totalFiles = this.activeQueue.size();
       long tb = 0L;
-      for (ModSyncEntry e : this.downloadable) {
+      for (ModSyncEntry e : this.activeQueue) {
          tb += e.size;
       }
 
@@ -319,73 +394,262 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
          return;
       }
 
-      String lastError = null;
       Path modsDirNorm = modsDir.normalize();
-      for (int i = 0; i < this.downloadable.size(); i++) {
-         if (this.downloadAbort) {
-            this.abortThrough();
-            return;
-         }
+      // TURN 节点基地址（信令零参与：复用 /relay/list，失败不影响下载；可取消）
+      String turnBase = resolveTurnBase(() -> this.downloadAbort);
+      if (this.downloadAbort) {
+         this.abortThrough();
+         return;
+      }
+      // 一次下载共用源测速池：同批文件共享镜像/CDN 的实测速率
+      ModDownloadSource.Pool pool = new ModDownloadSource.Pool();
 
-         ModSyncEntry e = this.downloadable.get(i);
-         this.currentName = e.title;
+      // 双层并发（对齐 PCL/HMCL）：多个模组同时下 + 每个模组内再分片并发。
+      // 文件级并发按 CPU 决定，下限 4；单文件内的分片并发由下载器自己管，
+      // 全局连接数由 ModSegmentDownloader 的信号量压住。
+      int cpu = Runtime.getRuntime().availableProcessors();
+      int concurrency = Math.max(1, Math.min(Math.min(cpu * 2, 16), this.activeQueue.size()));
+      ModSyncLog.info("modsync download: {} files, {} parallel", this.activeQueue.size(), concurrency);
+      java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
+      java.util.concurrent.atomic.AtomicReference<String> firstError = new java.util.concurrent.atomic.AtomicReference<>(null);
+      java.util.concurrent.atomic.AtomicBoolean fatal = new java.util.concurrent.atomic.AtomicBoolean(false);
+      List<Thread> workers = new ArrayList<>();
 
-         // H6：fileName 消毒——拒绝 ../、绝对路径、路径分隔符、冒号、控制字符，
-         // 防止恶意/错乱清单把文件写到 mods 目录之外。
-         if (!isSafeFileName(e.fileName, modsDirNorm)) {
-            ModSyncLog.warn("skip unsafe fileName entry: {} (title={})", e.fileName, e.title);
-            this.unresolvable.add(e.fileName);
-            lastError = e.title;
-            this.overallPct = this.totalBytes > 0 ? (int)Math.min(100L, this.bytesDone * 100L / this.totalBytes) : 0;
-            continue;
+      for (int w = 0; w < concurrency; w++) {
+         Thread t = new Thread(() -> {
+            while (!this.downloadAbort && !fatal.get()) {
+               int i = cursor.getAndIncrement();
+               if (i >= this.activeQueue.size()) {
+                  return;
+               }
+
+               ModSyncEntry e = this.activeQueue.get(i);
+               this.currentName = e.title;
+
+               // 玩家在进度面板点了「跳过此文件」：不再下载它，其余照常
+               if (this.userSkipped.contains(e.title)) {
+                  synchronized (this.unresolvable) {
+                     this.unresolvable.add(e.fileName);
+                  }
+                  continue;
+               }
+
+               // H6：fileName 消毒——拒绝 ../、绝对路径、路径分隔符、冒号、控制字符，
+               // 防止恶意/错乱清单把文件写到 mods 目录之外。
+               if (!isSafeFileName(e.fileName, modsDirNorm)) {
+                  ModSyncLog.warn("skip unsafe fileName entry: {} (title={})", e.fileName, e.title);
+                  synchronized (this.unresolvable) {
+                     this.unresolvable.add(e.fileName);
+                  }
+                  firstError.compareAndSet(null, e.title);
+                  continue;
+               }
+
+               try {
+                  // 玩家刚点取消：不再发起新的探测/下载
+                  if (this.downloadAbort) {
+                     return;
+                  }
+
+                  // TURN 只在该文件已存在于节点时作为首选源（HEAD 探测，可取消，2.5s 上限）
+                  List<String> extra = new ArrayList<>();
+                  String turnUrl = TurnModsClient.downloadUrlIfCached(turnBase, e.sha1, () -> this.downloadAbort);
+                  if (this.downloadAbort) {
+                     return;
+                  }
+
+                  if (turnUrl != null) {
+                     extra.add(turnUrl);
+                     ModSyncLog.info("turn cache hit for {} ({})", e.title, e.fileName);
+                  }
+
+                  // 单文件耗时超阈值时，让玩家自己决定是否跳过（不自动放弃，不设硬超时）
+                  long fileStart = System.currentTimeMillis();
+                  long bytes = ModrinthClient.downloadVerified(
+                     e.downloadUrl,
+                     e.sha512,
+                     (e.sha1 == null || e.sha1.isEmpty()) ? null : e.sha1,
+                     e.fileName,
+                     modsDir,
+                     () -> this.downloadAbort,
+                     extra,
+                     e.size,
+                     pool
+                  );
+                  long fileCost = System.currentTimeMillis() - fileStart;
+                  if (fileCost >= SLOW_FILE_PROMPT_MS) {
+                     ModSyncLog.info("slow file finished: {} took {}ms", e.fileName, fileCost);
+                  }
+
+                  synchronized (this.succeededIdx) {
+                     this.succeededIdx.add(i);
+                  }
+
+                  synchronized (this) {
+                     this.doneFiles++;
+                     this.bytesDone += bytes;
+                     long elapsed = Math.max(1L, System.currentTimeMillis() - this.startMs);
+                     double speed = this.bytesDone / (elapsed / 1000.0);
+                     long remainB = Math.max(0L, this.totalBytes - this.bytesDone);
+                     this.etaSec = speed > 0 ? (long) (remainB / speed) : -1L;
+                     this.overallPct = this.totalBytes > 0
+                        ? (int) Math.min(100L, this.bytesDone * 100L / this.totalBytes) : 0;
+                  }
+               } catch (ModrinthClient.AbortedException aborted) {
+                  // 玩家取消：静默收场，不算失败
+                  ModSyncLog.info("download {} cancelled by user", e.fileName);
+                  return;
+               } catch (Exception ex) {
+                  // 下载失败（慢/超时/查不到都可能）：试一次「请房主现传」懒上传。
+                  // 成功则把节点地址当额外源重试一次，仍失败才计入失败。
+                  ModSyncLog.warn("download {} failed: {}, trying host relay", e.fileName, ex.toString());
+                  Long retried = tryHostRelay(turnBase, e, modsDir, pool);
+                  if (retried == null) {
+                     synchronized (this.unresolvable) {
+                        this.unresolvable.add(e.fileName);
+                     }
+                     firstError.compareAndSet(null, e.title);
+                  } else {
+                     synchronized (this.succeededIdx) {
+                        this.succeededIdx.add(i);
+                     }
+                     synchronized (this) {
+                        this.doneFiles++;
+                        this.bytesDone += e.size;
+                     }
+                  }
+               }
+            }
+         }, "VoxLink-ModSync-DL-" + w);
+         t.setDaemon(true);
+         workers.add(t);
+         t.start();
+      }
+
+      // 等 worker 收尾：取消时不再无限 join，最多再等 8 秒强制收场，
+      // 避免底层连接异常时玩家永远停在"正在取消"。
+      long joinDeadline = System.currentTimeMillis() + 8000L;
+      for (Thread t : workers) {
+         long left = joinDeadline - System.currentTimeMillis();
+         if (left <= 0) {
+            break;
          }
 
          try {
-            // M11+H5：用 ModrinthClient 新签名（已与并行代理对齐），返回实际下载并校验通过的字节数。
-            // sha1 为空时传 null，由客户端决定是否放行校验。
-            long bytes = ModrinthClient.downloadVerified(
-               e.downloadUrl,
-               e.sha512,
-               (e.sha1 == null || e.sha1.isEmpty()) ? null : e.sha1,
-               e.fileName,
-               modsDir,
-               () -> this.downloadAbort
-            );
-            synchronized (this.succeededIdx) {
-               this.succeededIdx.add(i);
-            }
-
-            this.doneFiles++;
-            this.bytesDone += bytes;
-            long elapsed = Math.max(1L, System.currentTimeMillis() - this.startMs);
-            double speed = this.bytesDone / (elapsed / 1000.0);
-            long remainB = Math.max(0L, this.totalBytes - this.bytesDone);
-            this.etaSec = speed > 0 ? (long)(remainB / speed) : -1L;
-         } catch (ModrinthClient.AbortedException aborted) {
-            // 玩家取消：静默收场，不算失败
-            ModSyncLog.info("download {} cancelled by user", e.fileName);
-            this.abortThrough();
-            return;
-         } catch (Exception ex) {
-            ModSyncLog.warn("download {} failed: {}", e.fileName, ex.toString());
-            this.unresolvable.add(e.fileName);
-            lastError = e.title;
+            t.join(left);
+         } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            break;
          }
-
-         this.overallPct = this.totalBytes > 0 ? (int)Math.min(100L, this.bytesDone * 100L / this.totalBytes) : 0;
       }
 
       if (this.downloadAbort) {
+         // 还有没退出的 worker 也照常回选择界面（daemon 线程随进程回收）
+         for (Thread t : workers) {
+            if (t.isAlive()) {
+               t.interrupt();
+            }
+         }
+
          this.abortThrough();
          return;
       }
 
       final int okCount = this.succeededIdx.size();
+      final String lastError = firstError.get();
       if (okCount > 0 && lastError == null) {
          Minecraft.getInstance().execute(() -> Minecraft.getInstance().gui.setScreen(new ModSyncRestartScreen(okCount)));
       } else {
          final String err = lastError;
          this.failThrough(Component.translatable("voxlink.modsync.download_failed", err == null ? "?" : clip(err, 40)).getString());
+      }
+   }
+
+   /**
+    * 下载失败后的兜底：请房主把这个 jar 现传到中继节点，成功后重试一次。
+    *
+    * 这是「懒上传」的房客侧入口：慢/超时/查不到都会走到这里。
+    *
+    * @return 成功时返回字节数；不可达或仍失败返回 null
+    */
+   private Long tryHostRelay(String turnBase, ModSyncEntry e, Path modsDir, ModDownloadSource.Pool pool) {
+      if (turnBase == null || e.sha1 == null || e.sha1.isEmpty()) {
+         return null;
+      }
+      if (this.downloadAbort) {
+         return null;
+      }
+
+      try {
+         // 房客索要：信令 → 房主上传 → 节点可命中
+         String relayUrl = TurnModsClient.requestFromHost(turnBase, e.sha1, 20000L);
+         if (relayUrl == null || this.downloadAbort) {
+            return null;
+         }
+
+         ModSyncLog.info("host relay ready for {}, retrying", e.fileName);
+         List<String> extra = new ArrayList<>();
+         extra.add(relayUrl);
+         return (Long) ModrinthClient.downloadVerified(
+            e.downloadUrl,
+            e.sha512,
+            e.sha1,
+            e.fileName,
+            modsDir,
+            () -> this.downloadAbort,
+            extra,
+            e.size,
+            pool
+         );
+      } catch (Throwable t) {
+         ModSyncLog.info("host relay retry failed for {}: {}", e.fileName, t.toString());
+         return null;
+      }
+   }
+
+   /** 取 TURN 节点基地址（/relay/list；失败返回 null，下载自动回退镜像/官方）。 */   private static String resolveTurnBase(java.util.function.BooleanSupplier shouldAbort) {
+      try {
+         if (shouldAbort != null && shouldAbort.getAsBoolean()) {
+            return null;
+         }
+
+         var sc = icu.wuhui.voxlink.VoxLinkMod.getSignalingClient();
+         if (sc == null) {
+            return null;
+         }
+
+         var fut = sc.getRelayList();
+         // 分片轮询等：取消后立刻放弃，不再等满 4 秒
+         long deadline = System.currentTimeMillis() + 4000L;
+         while (true) {
+            if (shouldAbort != null && shouldAbort.getAsBoolean()) {
+               fut.cancel(true);
+               return null;
+            }
+
+            try {
+               var resp = fut.get(120L, java.util.concurrent.TimeUnit.MILLISECONDS);
+               if (resp == null || !resp.success || resp.data == null) {
+                  return null;
+               }
+
+               if (!resp.data.has("nodes") || !resp.data.get("nodes").isJsonArray()) {
+                  return null;
+               }
+
+               return TurnModsClient.pickBaseUrl(resp.data.getAsJsonArray("nodes"));
+            } catch (java.util.concurrent.TimeoutException te) {
+               if (System.currentTimeMillis() > deadline) {
+                  fut.cancel(true);
+                  return null;
+               }
+            }
+         }
+      } catch (InterruptedException ie) {
+         Thread.currentThread().interrupt();
+         return null;
+      } catch (Throwable t) {
+         return null;
       }
    }
 
@@ -397,7 +661,8 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
       this.applyPendingResolved();
       this.statusText = Component.translatable("voxlink.modsync.download_cancelled").getString();
       this.statusColor = VoxLinkColors.MUTED;
-      this.downloadAbort = false;
+      // 不清 downloadAbort：可能还有未退出的 worker，清标志会让它们继续下载剩余文件。
+      // 该标志在下次 startDownload 时会被显式重置为 false。
       Minecraft.getInstance().execute(this::rebuildInPlace);
    }
 
@@ -413,7 +678,7 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
 
    @Override
    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
-      super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+      super.render(graphics, mouseX, mouseY, partialTick);
       int centerX = this.width / 2;
       this.drawCenteredClipped(graphics, this.title.getString(), centerX, 10, VoxLinkColors.WHITE);
       this.drawCenteredClipped(graphics, Component.translatable(
@@ -611,6 +876,42 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
          this.copiedBtn.setMessage(Component.translatable("voxlink.modsync.copy"));
          this.copiedBtn.active = true;
          this.copiedBtn = null;
+      }
+
+      // 未识别确认的 arm 超时自动解除，避免玩家误以为按钮一直处于确认态
+      if (this.unverifiedArmed && System.currentTimeMillis() - this.unverifiedArmedAt > CONFIRM_WINDOW_MS) {
+         this.unverifiedArmed = false;
+         if (this.joinBtn != null) {
+            this.joinBtn.setMessage(Component.translatable(
+               "voxlink.modsync.download_all_unverified",
+               this.downloadable.size(), this.manualEntries.size()));
+         }
+      }
+
+      // 「跳过当前文件」按钮只在下载中且当前文件已耗时超阈值时出现（时长交玩家决策）
+      boolean wantSkip = this.state == State.DOWNLOADING
+         && !this.currentName.isEmpty()
+         && this.startMs > 0
+         && System.currentTimeMillis() - this.startMs >= SLOW_FILE_PROMPT_MS;
+      if (wantSkip && this.skipFileBtn == null) {
+         this.skipFileBtn = Button
+            .builder(Component.translatable("voxlink.modsync.skip_this_file"), b -> this.skipCurrentFile())
+            .bounds(this.width / 2 - 60, this.height - 30, 120, 20).build();
+         this.addRenderableWidget(this.skipFileBtn);
+      } else if (!wantSkip && this.skipFileBtn != null) {
+         this.removeWidget(this.skipFileBtn);
+         this.skipFileBtn = null;
+      }
+   }
+
+   /** 玩家主动跳过当前文件：只把这个文件标记进跳过集，其余继续。 */
+   private void skipCurrentFile() {
+      String name = this.currentName;
+      if (name != null && !name.isEmpty()) {
+         this.userSkipped.add(name);
+         ModSyncLog.info("user skipped slow file: {}", name);
+         this.statusText = Component.translatable("voxlink.modsync.skipped_one", name).getString();
+         this.statusColor = VoxLinkColors.WARNING;
       }
    }
 

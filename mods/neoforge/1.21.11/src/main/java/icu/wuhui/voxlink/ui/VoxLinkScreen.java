@@ -1,5 +1,6 @@
 package icu.wuhui.voxlink.ui;
 
+import icu.wuhui.voxlink.compat.PlatformImpl;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.config.LogUploadState;
 import icu.wuhui.voxlink.network.NatLabels;
@@ -391,8 +392,8 @@ public class VoxLinkScreen extends VoxLinkScreenBase {
                connMode = currentRoom.getConnectionMode();
             }
 
-            if (connMode != null && !connMode.toPlainString().isEmpty()) {
-               this.drawCenteredClipped(graphics, connMode.toPlainString(), centerX, modeY, VoxLinkColors.GRAY, panelInnerW);
+            if (connMode != null && !PlatformImpl.resolveString(connMode).isEmpty()) {
+               this.drawCenteredClipped(graphics, PlatformImpl.resolveString(connMode), centerX, modeY, VoxLinkColors.GRAY, panelInnerW);
                ConnectionState cs = ConnectionState.getCurrent();
                if (cs != ConnectionState.CONNECTED && cs != ConnectionState.IDLE && cs != ConnectionState.FAILED) {
                   StringBuilder detail = new StringBuilder();

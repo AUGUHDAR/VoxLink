@@ -2,6 +2,7 @@ package icu.wuhui.voxlink.platform;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -14,24 +15,28 @@ public final class Text {
    private final Object[] args;
    private final String literal;
    private final Style style;
+   private final List<Text> children;
 
-   private Text(String key, Object[] args, String literal, Style style) {
+   private Text(String key, Object[] args, String literal, Style style, List<Text> children) {
       this.key = key;
       this.args = args == null ? new Object[0] : args;
       this.literal = literal;
       this.style = style == null ? Style.EMPTY : style;
+      this.children = children == null || children.isEmpty()
+         ? Collections.emptyList()
+         : List.copyOf(children);
    }
 
    public static Text translatable(String key, Object... args) {
-      return new Text(Objects.requireNonNull(key, "key"), args, null, null);
+      return new Text(Objects.requireNonNull(key, "key"), args, null, null, null);
    }
 
    public static Text literal(String value) {
-      return new Text(null, null, value == null ? "" : value, null);
+      return new Text(null, null, value == null ? "" : value, null, null);
    }
 
    public static Text empty() {
-      return new Text(null, null, "", null);
+      return new Text(null, null, "", null, null);
    }
 
    public String getKey() {
@@ -43,8 +48,9 @@ public final class Text {
       return Arrays.copyOf(this.args, this.args.length);
    }
 
+   /** 字面量节点; 空壳容器不在此列。 */
    public boolean isLiteral() {
-      return this.key == null;
+      return this.key == null && this.literal != null;
    }
 
    public String getLiteral() {
@@ -59,18 +65,33 @@ public final class Text {
       if (s == null || s == Style.EMPTY) {
          return this;
       }
-      return new Text(this.key, this.args, this.literal, this.style.merge(s));
+      return new Text(this.key, this.args, this.literal, this.style.merge(s), this.children);
    }
 
-   public String toPlainString() {
-      if (this.literal != null) {
-         return this.literal;
+   /** 按 append 顺序返回, 恒非 null。 */
+   public List<Text> getChildren() {
+      return this.children;
+   }
+
+   /** 展开后叶子总数; 空壳容器不计自身。 */
+   public int flatSize() {
+      int n = this.isContainer() ? 0 : 1;
+      for (Text c : this.children) {
+         n += c.flatSize();
       }
-      // 未注入渲染时兜底: 裸 key 原样返回, 保证 UI 侧旧 getString() 调用永不 NPE/不丢参语义
-      return this.key == null ? "" : this.key;
+      return n;
    }
 
-   // 拼接语义保留本端样式: 顺序渲染后合并为 literal, 合法覆盖 .append 链的现存用途
+   /** 仅承载子节点的空壳。 */
+   public boolean isContainer() {
+      return this.key == null && this.literal == null && !this.children.isEmpty();
+   }
+
+   private boolean isEmpty() {
+      return this.key == null && this.literal != null && this.literal.isEmpty() && this.children.isEmpty();
+   }
+
+   /** 结构化拼接, 不塌成字面量。 */
    public Text append(Text other) {
       if (other == null || other.isEmpty()) {
          return this;
@@ -78,27 +99,51 @@ public final class Text {
       if (this.isEmpty()) {
          return other;
       }
-      return new Text(null, null, this.toPlainString() + other.toPlainString(), this.style);
+      List<Text> merged = new ArrayList<>(this.children.size() + 1);
+      if (this.isContainer()) {
+         merged.addAll(this.children);
+      } else {
+         merged.add(new Text(this.key, this.args, this.literal, this.style, this.children));
+      }
+      merged.add(other);
+      return new Text(null, null, null, null, merged);
    }
 
-   private boolean isEmpty() {
-      return this.literal != null && this.literal.isEmpty() && this.style == Style.EMPTY;
+   /** 无宿主时的降级文本; 可翻译段回落裸 key。 */
+   public String toPlainString() {
+      if (this.isContainer()) {
+         StringBuilder sb = new StringBuilder();
+         for (Text c : this.children) {
+            sb.append(c.toPlainString());
+         }
+         return sb.toString();
+      }
+      if (this.literal != null) {
+         StringBuilder sb = new StringBuilder(this.literal);
+         for (Text c : this.children) {
+            sb.append(c.toPlainString());
+         }
+         return sb.toString();
+      }
+      return this.key == null ? "" : this.key;
    }
 
+   /** 按分隔符拼接, 保留结构。 */
    public static Text join(String sep, List<Text> parts) {
-      StringBuilder sb = new StringBuilder();
+      Text result = empty();
+      String gap = sep == null ? "" : sep;
       boolean first = true;
       for (Text t : parts) {
          if (t == null) {
             continue;
          }
-         if (!first) {
-            sb.append(sep);
+         if (!first && !gap.isEmpty()) {
+            result = result.append(literal(gap));
          }
          first = false;
-         sb.append(t.toPlainString());
+         result = result.append(t);
       }
-      return literal(sb.toString());
+      return result;
    }
 
    @Override
@@ -112,18 +157,26 @@ public final class Text {
       return Objects.equals(this.key, t.key)
          && Objects.equals(this.literal, t.literal)
          && Arrays.equals(this.args, t.args)
-         && Objects.equals(this.style, t.style);
+         && Objects.equals(this.style, t.style)
+         && Objects.equals(this.children, t.children);
    }
 
    @Override
    public int hashCode() {
       int h = Objects.hash(this.key, this.literal, this.style);
-      return 31 * h + Arrays.hashCode(this.args);
+      h = 31 * h + Arrays.hashCode(this.args);
+      return 31 * h + this.children.hashCode();
    }
 
    @Override
    public String toString() {
-      return "Text{" + (this.isLiteral() ? "literal='" + this.literal + "'" : "key=" + this.key + ", args=" + Arrays.toString(this.args)) + "}";
+      if (this.isContainer()) {
+         return "Text{children=" + this.children + "}";
+      }
+      String self = this.isLiteral()
+         ? "literal='" + this.literal + "'"
+         : "key=" + this.key + ", args=" + Arrays.toString(this.args);
+      return this.children.isEmpty() ? "Text{" + self + "}" : "Text{" + self + ", children=" + this.children + "}";
    }
 
    /** 样式值类型: 字段与设计文档 1.1 一致, 仅承载现存用值。 */

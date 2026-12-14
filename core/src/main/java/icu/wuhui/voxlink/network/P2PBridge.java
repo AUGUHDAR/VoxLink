@@ -60,6 +60,15 @@ public class P2PBridge {
    private static volatile int joinerPort = -1;
    private static volatile int hostPort = -1;
    private static final List<P2PBridge.BridgePair> activePairs = new CopyOnWriteArrayList<>();
+   /**
+    * 房主侧「被中继会话」载体登记表：key=被中继房客的 clientId。
+    *
+    * <p>用途：同中继者换径时按 clientId 精确找到该房客自己的载体并原子替换，
+    * 使本地 MC 连接全程不动。每个房客一格，互不干扰——换一个房客的路径
+    * 不会碰到其他房客的载体、子通道或泵线程。
+    */
+   private static final java.util.concurrent.ConcurrentHashMap<String, P2PBridge.RelayedCarrier> relayedCarriers =
+      new java.util.concurrent.ConcurrentHashMap<>();
    private static final CopyOnWriteArrayList<ScheduledFuture<?>> pendingUdpTimeouts = new CopyOnWriteArrayList<>();
    private static volatile String currentHostIp;
    private static volatile int currentHostPort;
@@ -72,6 +81,9 @@ public class P2PBridge {
    private static final AtomicBoolean currentJoinerMcSocketLock = new AtomicBoolean(false);
    private static volatile Socket currentJoinerMcSocket = null;
    private static final AtomicBoolean joinerBridgeConnected = new AtomicBoolean(false);
+   /** 已服务过的 MC 会话数：常驻桥据此区分"从未连上"与"空闲等待下一位玩家"。 */
+   private static final java.util.concurrent.atomic.AtomicInteger joinerServedSessions =
+      new java.util.concurrent.atomic.AtomicInteger(0);
 
    public static synchronized CompletableFuture<Integer> startHostBridge(int minecraftPort) {
       cancelled.set(false);
@@ -857,6 +869,15 @@ public class P2PBridge {
       joinerPort = -1;
       currentHostIp = null;
       currentHostPort = 0;
+      // 房客 MC socket 是静态强引用，两个泵都不关它：不在这里关就是每会话泄漏一个句柄+线程
+      Socket staleJoinerMc = currentJoinerMcSocket;
+      currentJoinerMcSocket = null;
+      if (staleJoinerMc != null) {
+         try {
+            staleJoinerMc.close();
+         } catch (IOException ignored) {
+         }
+      }
       joinerBridgeConnected.set(false);
       tcpJoinerBridgeConnectedV4.set(false);
       tcpJoinerBridgeConnectedV6.set(false);
@@ -925,6 +946,7 @@ public class P2PBridge {
    public static synchronized int startUdpJoinerBridge(ReliableUdpTransport transport) {
       cancelled.set(false);
       joinerBridgeConnected.set(false);
+      joinerServedSessions.set(0);
       resetJoinerDownlink();
       boolean hasActiveUdp = activeUdpTransports.stream().anyMatch(t -> t.isConnected());
       if (running.get() && joinerPort > 0 && hasActiveUdp) {
@@ -942,6 +964,8 @@ public class P2PBridge {
          joinerSessionAlive = true;
          activeUdpTransports.add(transport);
          joinerCarrier = transport;
+         // 常驻桥 = 载具要跨多条 MC 连接复用
+         transport.enableReusableMainStream();
          transport.start();
          getOrCreateExecutor().execute(() -> acceptUdpJoinerConnections(joinerServer, transport));
          icu.wuhui.voxlink.ui.UiLogBus.push(0, "voxlink.logui.bridge_connecting");
@@ -1057,6 +1081,12 @@ public class P2PBridge {
       return joinerCarrier;
    }
 
+   /** joiner 桥承载是否仍存活（诊断用：桥在但载具已死 = 需要换道）。 */
+   public static boolean isJoinerCarrierAlive() {
+      ReliableUdpTransport t = joinerCarrier;
+      return t != null && t.isConnected();
+   }
+
    /**
     * 热切 joiner 桥承载：排干旧传输出口积压 → 原子换载具 → 种子重放 → 关旧开新。
     * seedJournal（连接期上行日志）必须在泵解除暂停前、在临界区内写入新载具——
@@ -1147,7 +1177,10 @@ public class P2PBridge {
       int consecutiveTimeouts = 0;
       String label = "UDP joiner";
 
-      while (running.get() && !js.isClosed() && !joinerBridgeConnected.get()) {
+      // 常驻 accept：一条 MC 连接（含服务器列表的一次 status ping）走完就回到 accept 等下一条，
+      // 直到桥被显式停止。旧形态只 accept 一次且 MC 一断就销毁载具，等于列表 ping 吃掉唯一
+      // 名额后玩家真正点"加入"时端口已关——"给了 127.0.0.1:xxxx 却根本进不去"的根因。
+      while (running.get() && !js.isClosed()) {
          try {
             Socket mcClient;
             try {
@@ -1157,8 +1190,13 @@ public class P2PBridge {
                   continue;
                }
 
-               LOGGER.warn("[Bridge] {} half-open detected ({} timeouts), closing", label, consecutiveTimeouts);
-               break;
+               // 只有"从未有 MC 连上"才判半开；已服务过会话的空闲等待不算（玩家可能还没连）。
+               if (joinerServedSessions.get() == 0) {
+                  LOGGER.warn("[Bridge] {} half-open detected ({} timeouts), closing", label, consecutiveTimeouts);
+                  break;
+               }
+               consecutiveTimeouts = 0;
+               continue;
             }
 
             consecutiveTimeouts = 0;
@@ -1184,10 +1222,14 @@ public class P2PBridge {
             }
 
             joinerBridgeConnected.set(true);
+            joinerServedSessions.incrementAndGet();
             LOGGER.info("UDP: MC client connected to joiner bridge");
             ExecutorService exec = getOrCreateExecutor();
             exec.submit(() -> bridgeCarrierToMcJoiner(mcClient));
             bridgeMcToCarrierJoiner(mcClient);
+            // 本次会话结束：不动 stop、不注销登记，直接接下一条。
+            LOGGER.info("[Bridge] MC 连接结束，本地桥保持常驻等待下一条连接");
+            joinerBridgeConnected.set(false);
          } catch (IOException e) {
             if (running.get() && !js.isClosed()) {
                LOGGER.warn("UDP joiner bridge accept error: {}", e.getMessage());
@@ -1241,6 +1283,11 @@ public class P2PBridge {
                   carrierDeadSince = 0L;
                   continue;
                }
+               // 对端结束本次会话（常驻桥语义）：载具仍活就只收尾本地连接，等下一段首包。
+               if (t.isConnected() && running.get() && joinerSessionAlive) {
+                  LOGGER.info("[Bridge] 对端结束本次会话，承载仍活，等待下一段首包");
+                  return;
+               }
                // 当前载具死亡：若桥还活着，可能是换道挂起中——等新载具
                if (carrierDeadSince == 0L) {
                   carrierDeadSince = System.currentTimeMillis();
@@ -1277,6 +1324,22 @@ public class P2PBridge {
       }
    }
 
+   /**
+    * 通知对端"本次 MC 会话结束"而不动载具。
+    * mux 下用 chan0 的 1 字节 EOF 当边界；未 mux（1.2.0 及更早对端）什么都不发、也不关传输
+    * （发帧会污染旧版字节流，关传输会带走常驻桥），对端靠传输层静默判死收敛。
+    */
+   private static void endJoinerSessionBoundary() {
+      ReliableUdpTransport t = joinerCarrier;
+      if (t == null) {
+         return;
+      }
+      try {
+         t.closeSubstream(0);
+      } catch (Exception ignored) {
+      }
+   }
+
    /** joiner 上行泵：MC 客户端 → 中继/host。写出口在热切锁内进行（暂停时 wait），热切换载续搬。 */
    private static void bridgeMcToCarrierJoiner(Socket mcSocket) {
 
@@ -1288,14 +1351,9 @@ public class P2PBridge {
          while (running.get() && !mcSocket.isClosed()) {
             int bytesRead = mcIn.read(buffer);
             if (bytesRead == -1) {
+               // MC 断开只是"本次会话结束"，不是载具死亡：常驻桥要接下一条连接。
                LOGGER.info("MC->UDP joiner pump end: MC closed");
-               ReliableUdpTransport t2 = joinerCarrier;
-               if (t2 != null) {
-                  try {
-                     t2.close();
-                  } catch (Exception ignored) {
-                  }
-               }
+               endJoinerSessionBoundary();
                return;
             }
             if (bytesRead <= 0) {
@@ -1389,32 +1447,173 @@ public class P2PBridge {
    /**
     * 玩家中继 v2（mux 子通道）host 侧桥：被中继房客的会话承载在候选者传输的子通道上。
     * 桥死只关子通道（EOF 标记），绝不关父传输——候选者自己的会话不能被连坐。
+    *
+    * @param relayedClientId   被中继的房客（这条会话属于它）
+    * @param relayCandClientId 承载这条会话的中继者（候选者）身份；换径时按它取当前传输
+    * @param parentTransport   建桥当下的传输快照（后续换径由候选者身份驱动刷新）
+    * @param muxChan           该会话在候选者传输上占用的子通道号
     */
-   public static synchronized void startUdpHostBridgeForRelayedClient(String relayedClientId, ReliableUdpTransport parentTransport, int muxChan, int mcPort, Runnable onClose) {
-      startHostBridgeCore("relay:" + relayedClientId, new HostBridgeCarrier() {
-         @Override
-         public InputStream input() {
-            return parentTransport.getSubstreamInput(muxChan);
+   public static synchronized void startUdpHostBridgeForRelayedClient(
+      String relayedClientId, String relayCandClientId, ReliableUdpTransport parentTransport, int muxChan, int mcPort, Runnable onClose
+   ) {
+      RelayedCarrier carrier = new RelayedCarrier(relayedClientId, relayCandClientId, parentTransport, muxChan);
+      if (relayedClientId != null) {
+         relayedCarriers.put(relayedClientId, carrier);
+      }
+      Runnable wrapped = () -> {
+         // 会话收尾：只摘自己这一格，绝不动其他房客的登记
+         if (relayedClientId != null) {
+            relayedCarriers.remove(relayedClientId, carrier);
          }
-
-         @Override
-         public OutputStream output() {
-            return parentTransport.getSubstreamOutput(muxChan);
+         if (onClose != null) {
+            onClose.run();
          }
+      };
+      startHostBridgeCore("relay:" + relayedClientId, carrier, mcPort, wrapped);
+   }
 
-         @Override
-         public boolean alive() {
-            return parentTransport.isConnected();
-         }
+   /**
+    * host 侧被中继会话的「当前传输」供应器：按中继者身份从在册传输里取。
+    *
+    * <p>这是无感换径的关键。中继者自己换道时（它的 joiner 桥在本地换承载），
+    * 房主侧这边 `activeUdpTransports` 里那个 key 的传输对象会被替换；
+    * 桥只要每次都按 key 去取，就自动跟上了新路径——**不需要任何新信令**，
+    * 也不需要房主侧知道"换道"这件事发生过。
+    *
+    * <p>由 RoomManager/ConnectionManager 在建房时注入，避免 net 层反向依赖 room 层。
+    */
+   public interface TransportLookup {
+      ReliableUdpTransport get(String clientId);
+   }
 
-         @Override
-         public void shutdown() {
-            try {
-               parentTransport.closeSubstream(muxChan);
-            } catch (Exception e) {
+   private static volatile TransportLookup relayTransportLookup;
+
+   public static void setRelayTransportLookup(TransportLookup lookup) {
+      relayTransportLookup = lookup;
+   }
+
+
+   /**
+    * 同中继者换径（房主侧）：把某个被中继房客的承载原子替换成新路径。
+    *
+    * <p>只在"同一个中继者、换传输路径"时调用——此时子通道语义连续、字节序天然接续，
+    * 本地 MC 连接全程不动，房客无感。换成另一个中继者属于新建会话，不支持本方法
+    * （那种情况走快速重连）。
+    *
+    * <p>隔离保证：只替换该 {@code relayedClientId} 自己的那一格；
+    * 其他房客的载体、子通道、泵线程完全不受影响。
+    *
+    * @return 是否找到该房客的载体并完成替换
+    */
+   public static boolean swapRelayedCarrier(String relayedClientId, ReliableUdpTransport newTransport, int newChan) {
+      if (relayedClientId == null) {
+         return false;
+      }
+      RelayedCarrier carrier = relayedCarriers.get(relayedClientId);
+      if (carrier == null) {
+         LOGGER.warn("[Bridge] swapRelayedCarrier: no carrier for {}", relayedClientId);
+         return false;
+      }
+      return carrier.swap(newTransport, newChan);
+   }
+
+   /**
+    * 房主侧「被中继会话」的可热切载体：按房客 clientId 隔离，支持同中继者换径。
+    *
+    * <p>为什么不直接用匿名类按值捕获：那样 {@code parentTransport} / {@code muxChan} 在
+    * 建桥那一刻就定死了，换路只能拆桥重建，而拆桥会切断房主侧到本地 MC 服务器的 TCP，
+    * 玩家直接被踢出世界。做成可替换引用后，换路时本地 MC 连接全程不动。
+    *
+    * <p><b>隔离纪律</b>（对应"不能影响其他房客"）：
+    * <ul>
+    *   <li>每个被中继房客一个实例，句柄只属于它自己；换径只动自己这一格。</li>
+    *   <li>绝不触碰候选者自己的 chan0 会话（那是中继者本人的 MC 连接）。</li>
+    *   <li>绝不触碰其他房客的子通道。</li>
+    * </ul>
+    *
+    * <p><b>无感边界</b>：仅当"同一个中继者、换传输路径"时成立（子通道语义连续，
+    * 字节序天然接续）。换成另一个中继者属于新建会话，做不到无感——那种情况走重连路径。
+    */
+   private static final class RelayedCarrier implements HostBridgeCarrier {
+      private final String relayedClientId;
+      /** 中继者身份：换径时按它从在册传输里取当前承载，无需任何信令。 */
+      private final String relayCandClientId;
+      /** 建桥当下的传输快照，兼作 lookup 不可用时的兜底。 */
+      private volatile ReliableUdpTransport transport;
+      private volatile int chan;
+
+      RelayedCarrier(String relayedClientId, String relayCandClientId, ReliableUdpTransport transport, int chan) {
+         this.relayedClientId = relayedClientId;
+         this.relayCandClientId = relayCandClientId;
+         this.transport = transport;
+         this.chan = chan;
+      }
+
+      /**
+       * 取当前承载传输。
+       *
+       * <p>优先按中继者身份去在册传输里查最新的一格：中继者换道后，那边的
+       * `activeUdpTransports.get(key)` 已经指向新传输，这里跟着走就自动完成了换径。
+       * 查不到（lookup 未注入 / 该中继者已注销）才回落到建桥时的快照。
+       *
+       * <p>这就是"同中继换径无感"的实现：房主侧本地 MC 连接全程不动，
+       * 变化的只是这个 getter 返回的对象。
+       */
+      private ReliableUdpTransport current() {
+         String key = this.relayCandClientId;
+         if (key != null) {
+            TransportLookup lookup = relayTransportLookup;
+            if (lookup != null) {
+               ReliableUdpTransport t = lookup.get(key);
+               if (t != null && t.isConnected()) {
+                  return t;
+               }
             }
          }
-      }, mcPort, onClose);
+         return this.transport;
+      }
+
+      @Override
+      public InputStream input() {
+         return this.current().getSubstreamInput(this.chan);
+      }
+
+      @Override
+      public OutputStream output() {
+         return this.current().getSubstreamOutput(this.chan);
+      }
+
+      @Override
+      public boolean alive() {
+         ReliableUdpTransport t = this.current();
+         return t != null && t.isConnected();
+      }
+
+      @Override
+      public void shutdown() {
+         try {
+            ReliableUdpTransport t = this.current();
+            int c = this.chan;
+            if (t != null && c > 0) {
+               t.closeSubstream(c);
+            }
+         } catch (Exception e) {
+         }
+      }
+
+      /**
+       * 同中继者换径：原子替换父传输与子通道号，本地 MC 连接不动。
+       * 只替换引用；旧传输的收尾由调用方负责（与房客侧 swapJoinerCarrier 同纪律）。
+       */
+      boolean swap(ReliableUdpTransport newTransport, int newChan) {
+         if (newTransport == null || newChan <= 0) {
+            return false;
+         }
+         this.transport = newTransport;
+         this.chan = newChan;
+         LOGGER.info("[Bridge] relayed carrier swapped for {} -> chan{}", this.relayedClientId, newChan);
+         return true;
+      }
    }
 
    /** host 侧桥载体：一条会话的来往流 + 存活判定 + 会话级收尾（不动承载它的传输全局生命）。 */

@@ -260,9 +260,37 @@ public final class PlatformImpl {
         return text == null ? null : toComponent(text);
     }
 
-    /** Text→Component 全语义映射: 翻译/字面量/样式/点击/悬停。 */
-    static Component toComponent(Text text) {
+    /** Text→已翻译纯文本; UI 直绘走这里, 不再暴露裸 key。 */
+    public static String resolveString(Text text) {
+        if (text == null) {
+            return "";
+        }
+        Component c = toComponent(text);
+        return c == null ? "" : c.getString();
+    }
+
+    /** Text→Component 全语义映射: 翻译/字面量/样式/子节点/点击/悬停。 */
+    public static Component toComponent(Text text) {
+        if (text.isContainer()) {
+            MutableComponent merged = Component.empty();
+            boolean first = true;
+            for (Text child : text.getChildren()) {
+                Component c = toComponent(child);
+                // 容器样式只覆盖首段, 与 withStyle().append() 保持一致
+                if (first) {
+                    first = false;
+                    if (c instanceof MutableComponent mc) {
+                        c = withStyle(mc, text.getStyle());
+                    }
+                }
+                merged.append(c);
+            }
+            return merged;
+        }
         MutableComponent base = text.isLiteral() ? Component.literal(text.getLiteral()) : Component.translatable(text.getKey(), text.getArgs());
+        for (Text child : text.getChildren()) {
+            base.append(toComponent(child));
+        }
         return withStyle(base, text.getStyle());
     }
 

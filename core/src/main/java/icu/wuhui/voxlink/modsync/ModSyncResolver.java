@@ -39,12 +39,13 @@ public final class ModSyncResolver {
    private static final Set<String> NEGATIVE = ConcurrentHashMap.newKeySet();
    /** 进行中的解析会话（清单键），防同清单双跑 */
    private static final Set<String> ACTIVE_SESSIONS = ConcurrentHashMap.newKeySet();
-   private static final ExecutorService POOL = Executors.newFixedThreadPool(6, r -> {
+   private static final ExecutorService POOL = Executors.newFixedThreadPool(8, r -> {
       Thread t = new Thread(r, "VoxLink-ModSync-Resolve");
       t.setDaemon(true);
       return t;
    });
-   private static final int MAX_PER_MINUTE = 240;
+   /** 全局限流：8 线程下每条 3~5 次请求，480/min 才不会被自身限速卡住。 */
+   private static final int MAX_PER_MINUTE = 480;
    private static final long WINDOW_MS = 60000L;
    private static final AtomicLong WINDOW_START = new AtomicLong(0L);
    private static final AtomicInteger WINDOW_COUNT = new AtomicInteger(0);
@@ -195,6 +196,14 @@ public final class ModSyncResolver {
       String key = keyOf(e);
       ModSyncEntry hit = RESOLVED.get(key);
       if (hit == null && !NEGATIVE.contains(key)) {
+         // 落盘缓存优先：手工装的小众模组集合几周不变，命中时整条链路零网络
+         hit = ModSyncResolveCache.get(key);
+         if (hit != null) {
+            ModSyncLog.info("resolve cache hit: {}", clip(e.fileName));
+         }
+      }
+
+      if (hit == null && !NEGATIVE.contains(key)) {
          try {
             hit = query(e, key);
          } catch (InterruptedException ie) {
@@ -288,7 +297,10 @@ public final class ModSyncResolver {
             cb.onResolved(null, dep, BUCKET_DOWNLOADABLE);
             processDeps(dep, ctx, depth + 1, cb);
          } catch (Exception ex) {
-            ModSyncLog.warn("dep {} failed: {}", pid, ex.toString());
+            // 查询失败 ≠ 该依赖不存在：回滚占位，否则重试轮永远跳过它，
+            // 房客带着缺依赖的模组进服（类注释自己写了"网络失败不等于未找到"）。
+            ctx.seen.remove("mr:" + pid);
+            ModSyncLog.warn("dep {} failed (will retry): {}", pid, ex.toString());
          }
       }
 
@@ -444,34 +456,54 @@ public final class ModSyncResolver {
             meta = ModrinthClient.project(projectId);
          }
       } else {
+         // 优先用房主 jar 内元数据识别出的 modId 搜（比文件名准得多，一次即中）
          String q = ModSyncEntry.guessTitleFromFileName(e.fileName);
          if (q.isEmpty()) {
             q = stripJar(e.fileName);
          }
 
-         guard();
-         JsonArray hits = ModrinthClient.search(q, loader, gv);
-         JsonObject hit = pickHit(hits, q);
-         if (hit == null) {
-            // 放宽：去掉版本过滤再试（版本标注差异经常误伤）
+         String modId = e.slug;
+         if (!modId.isEmpty()) {
             guard();
-            hits = ModrinthClient.search(q, loader, "");
-            hit = pickHit(hits, q);
-         }
-
-         if (hit == null) {
-            // 再用原始文件名试（猜名切不动的黏连名常有救）
-            String raw = stripJar(e.fileName);
-            if (!raw.isBlank() && !raw.equalsIgnoreCase(q)) {
+            JsonArray byId = ModrinthClient.search(modId, loader, gv);
+            JsonObject hit = pickHit(byId, modId);
+            if (hit == null) {
                guard();
-               hits = ModrinthClient.search(raw, loader, "");
-               hit = pickHit(hits, raw);
+               byId = ModrinthClient.search(modId, loader, "");
+               hit = pickHit(byId, modId);
+            }
+
+            if (hit != null) {
+               meta = hit;
+               projectId = str(hit, "project_id");
             }
          }
 
-         if (hit != null) {
-            meta = hit;
-            projectId = str(hit, "project_id");
+         if (meta == null) {
+            guard();
+            JsonArray hits = ModrinthClient.search(q, loader, gv);
+            JsonObject hit = pickHit(hits, q);
+            if (hit == null) {
+               // 放宽：去掉版本过滤再试（版本标注差异经常误伤）
+               guard();
+               hits = ModrinthClient.search(q, loader, "");
+               hit = pickHit(hits, q);
+            }
+
+            if (hit == null) {
+               // 再用原始文件名试（猜名切不动的黏连名常有救）
+               String raw = stripJar(e.fileName);
+               if (!raw.isBlank() && !raw.equalsIgnoreCase(q)) {
+                  guard();
+                  hits = ModrinthClient.search(raw, loader, "");
+                  hit = pickHit(hits, raw);
+               }
+            }
+
+            if (hit != null) {
+               meta = hit;
+               projectId = str(hit, "project_id");
+            }
          }
       }
 
@@ -480,6 +512,7 @@ public final class ModSyncResolver {
          ModSyncEntry cf = cfLookup(e);
          if (cf != null) {
             RESOLVED.put(key, cf);
+            ModSyncResolveCache.put(key, cf);
             return cf;
          }
 
@@ -518,7 +551,15 @@ public final class ModSyncResolver {
          }
       }
 
+      // 来源标记：界面据此区分「平台已审核」与「房主直传的未知文件」
+      out.sourceKind = out.downloadUrl.isEmpty() ? ModSyncEntry.SOURCE_HOST : ModSyncEntry.SOURCE_MR;
+
       RESOLVED.put(key, out);
+      // 只有拿到可下载地址才落盘：仅元数据的条目下次仍需重查（版本可能更新）
+      if (!out.downloadUrl.isEmpty()) {
+         ModSyncResolveCache.put(key, out);
+      }
+
       return out;
    }
 
@@ -566,6 +607,8 @@ public final class ModSyncResolver {
       }
 
       tryCfFile(out, out.title, e.fileName);
+      // 来源标记：CF 认到的也属「平台已审核」；无下载地址才是未知来源
+      out.sourceKind = out.downloadUrl.isEmpty() ? ModSyncEntry.SOURCE_HOST : ModSyncEntry.SOURCE_CF;
       return out;
    }
 

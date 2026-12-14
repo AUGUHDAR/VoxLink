@@ -765,84 +765,162 @@ public class StunProbe {
       }
    }
 
-   private static StunProbe.NatType detectNatTypeWithRfc5780(DatagramSocket socket, String stunHost, int stunPort, int altStunPort) {
-      int originalTimeout = -1;
-
+   /**
+    * RFC 5780 行为探测：按 RFC 原文四步走，用服务器声明的 OTHER-ADDRESS 而不是猜"主端口 +1"。
+    *
+    * <p>过去用 {@code stunPort + 1} 当备用端口，公网 STUN 服务器几乎不满足这个规律，
+    * 于是 CHANGE-REQUEST 永远走不通，FULL_CONE / RESTRICTED_CONE 在线上从未被判出过。
+    * 现在的顺序是：
+    * <ol>
+    *   <li>普通 Binding，取映射地址与 OTHER-ADDRESS；</li>
+    *   <li>CHANGE-REQUEST(换 IP + 换端口)，响应源 IP 变了 ⇒ 全锥型；</li>
+    *   <li>CHANGE-REQUEST(只换端口)，响应源端口变了 ⇒ 受限锥型；</li>
+    *   <li>向 OTHER-ADDRESS 重采样，映射端口跟着变 ⇒ 对称型，不变 ⇒ 端口受限锥型。</li>
+    * </ol>
+    * 服务器不给 OTHER-ADDRESS 时返回 null，交由多服务器端口差法兜底。
+    */
+   private static StunProbe.NatType detectNatTypeWithRfc5780(DatagramSocket socket, String stunHost, int stunPort) {
       try {
-         originalTimeout = socket.getSoTimeout();
-         socket.setSoTimeout(800);
-      } catch (Exception var41) {
-      }
-
-      try {
-         InetAddress addr = InetAddress.getByName(stunHost);
-         byte[] req1 = createBindingRequest();
-         socket.send(new DatagramPacket(req1, req1.length, addr, stunPort));
-         byte[] buf = new byte[576];
-         DatagramPacket recv = new DatagramPacket(buf, buf.length);
-
+         int originalTimeout = socket.getSoTimeout();
+         socket.setSoTimeout(1000);
          try {
-            socket.receive(recv);
-         } catch (SocketTimeoutException e) {
-            VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 Step1 no response, fallback");
-            return null;
-         }
-
-         byte[] resp1 = new byte[recv.getLength()];
-         System.arraycopy(recv.getData(), 0, resp1, 0, recv.getLength());
-         StunProbe.MappedAddress m1 = parseBindingResponse(resp1, req1);
-         if (m1 == null) {
-            VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 Step1 parse failed, fallback");
-            return null;
-         }
-
-         InetSocketAddress changeResp = sendChangeRequest(socket, stunHost, stunPort, false, true);
-         if (changeResp != null) {
-            byte[] req3 = createBindingRequest();
-            socket.send(new DatagramPacket(req3, req3.length, addr, altStunPort));
-            DatagramPacket recv3 = new DatagramPacket(buf, buf.length);
-
+            return detectNatTypeWithRfc5780Inner(socket, stunHost, stunPort);
+         } finally {
             try {
-               socket.receive(recv3);
-               VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined FullCone (CHANGE-REQUEST success + altPort response)");
-               return StunProbe.NatType.FULL_CONE;
-            } catch (SocketTimeoutException e) {
-               VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined RestrictedCone (CHANGE-REQUEST success + altPort no response)");
-               return StunProbe.NatType.RESTRICTED_CONE;
-            }
-         } else {
-            byte[] reqSym = createBindingRequest();
-            socket.send(new DatagramPacket(reqSym, reqSym.length, addr, altStunPort));
-            DatagramPacket recvSym = new DatagramPacket(buf, buf.length);
-            StunProbe.MappedAddress mSym = tryRecvMapped(socket, recvSym, reqSym);
-            if (mSym != null && mSym.port != m1.port) {
-               VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 detected symmetric NAT ({} vs {}), fallback to delta method", m1.port, mSym.port);
-               return null;
-            } else {
-               byte[] reqRe = createBindingRequest();
-               socket.send(new DatagramPacket(reqRe, reqRe.length, addr, stunPort));
-               DatagramPacket recvRe = new DatagramPacket(buf, buf.length);
-               StunProbe.MappedAddress mRe = tryRecvMapped(socket, recvRe, reqRe);
-               if (mRe != null && mRe.port != m1.port && mRe.port != 0) {
-                  VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 re-sample main port: {} -> {}, symmetric NAT, fallback to delta method", m1.port, mRe.port);
-                  return null;
-               } else {
-                  VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined PortRestricted (CHANGE-REQUEST no response, non-symmetric)");
-                  return StunProbe.NatType.PORT_RESTRICTED_CONE;
-               }
+               socket.setSoTimeout(originalTimeout);
+            } catch (Exception ignored) {
             }
          }
       } catch (Exception e) {
          VoxLinkMod.LOGGER.debug("[StunProbe] RFC5780 exception: {}", e.getMessage());
          return null;
-      } finally {
+      }
+   }
+
+   private static StunProbe.NatType detectNatTypeWithRfc5780Inner(DatagramSocket socket, String stunHost, int stunPort) throws Exception {
+      InetAddress addr = InetAddress.getByName(stunHost);
+      byte[] req1 = createBindingRequest();
+      socket.send(new DatagramPacket(req1, req1.length, addr, stunPort));
+      byte[] buf = new byte[1500];
+      DatagramPacket recv = new DatagramPacket(buf, buf.length);
+      try {
+         socket.receive(recv);
+      } catch (SocketTimeoutException e) {
+         VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 Step1 no response, fallback");
+         return null;
+      }
+      byte[] resp1 = new byte[recv.getLength()];
+      System.arraycopy(recv.getData(), 0, resp1, 0, recv.getLength());
+      StunProbe.MappedAddress m1 = parseBindingResponse(resp1, req1);
+      StunProbe.MappedAddress other = parseOtherAddress(resp1, req1);
+      if (m1 == null) {
+         VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 Step1 parse failed, fallback");
+         return null;
+      }
+      // 注意：这里**不**因为缺少 OTHER-ADDRESS 就放弃。
+      // 生产实测主力服务器（google / bilibili）并不声明 OTHER-ADDRESS，
+      // 却确实接受主端口的 CHANGE-REQUEST——放弃等于丢掉绝大多数锥型判定。
+
+      // 第 2 步：换 IP + 换端口（发往主端口，由服务器决定是否换源回包）
+      byte[] changeBoth = createBindingRequestWithChange(true, true);
+      socket.send(new DatagramPacket(changeBoth, changeBoth.length, addr, stunPort));
+      DatagramPacket recvBoth = new DatagramPacket(buf, buf.length);
+      try {
+         socket.receive(recvBoth);
+         InetAddress src = recvBoth.getAddress();
+         if (src != null && !src.equals(addr)) {
+            VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined FullCone (CHANGE-REQUEST changed source IP)");
+            return StunProbe.NatType.FULL_CONE;
+         }
+      } catch (SocketTimeoutException ignored) {
+      }
+
+      // 第 3 步：只换端口
+      byte[] changePort = createBindingRequestWithChange(false, true);
+      socket.send(new DatagramPacket(changePort, changePort.length, addr, stunPort));
+      DatagramPacket recvPort = new DatagramPacket(buf, buf.length);
+      try {
+         socket.receive(recvPort);
+         if (recvPort.getPort() != stunPort) {
+            VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined RestrictedCone (CHANGE-REQUEST changed source port)");
+            return StunProbe.NatType.RESTRICTED_CONE;
+         }
+      } catch (SocketTimeoutException ignored) {
+      }
+
+      // 第 4 步：换目的地重采样，看映射端口是否漂移。
+      // 候选按优先级：OTHER-ADDRESS（若声明）→ 主端口 + 1（旧实现，仍覆盖大量服务器）。
+      // 不叠加等待：有 OTHER-ADDRESS 就只试它；没有才退回旧的「主端口 + 1」。
+      // 两者都试会让每次探测多等一个超时周期，拖慢整个 NAT 判定。
+      java.util.List<int[]> altPorts = new java.util.ArrayList<>();
+      String altHost = stunHost;
+      if (other != null) {
+         altHost = other.ip;
+         altPorts.add(new int[]{other.port});
+      }
+      if (altPorts.isEmpty()) {
+         altPorts.add(new int[]{stunPort + 1});
+      }
+      InetAddress otherAddr;
+      try {
+         otherAddr = InetAddress.getByName(altHost);
+      } catch (Exception e) {
+         VoxLinkMod.LOGGER.debug("[StunProbe] 备用地址不可解析: {}", altHost);
+         return StunProbe.NatType.PORT_RESTRICTED_CONE;
+      }
+      for (int[] altPortBox : altPorts) {
+         int altPort = altPortBox[0];
+         if (altPort <= 0 || altPort > 65535) {
+            continue;
+         }
+         byte[] reqAlt = createBindingRequest();
+         socket.send(new DatagramPacket(reqAlt, reqAlt.length, otherAddr, altPort));
+         DatagramPacket recvAlt = new DatagramPacket(buf, buf.length);
          try {
-            if (originalTimeout >= 0) {
-               socket.setSoTimeout(originalTimeout);
-            }
-         } catch (Exception var36) {
+            socket.receive(recvAlt);
+         } catch (SocketTimeoutException e) {
+            continue;
+         }
+         byte[] respAlt = new byte[recvAlt.getLength()];
+         System.arraycopy(recvAlt.getData(), 0, respAlt, 0, recvAlt.getLength());
+         StunProbe.MappedAddress alt = parseBindingResponse(respAlt, reqAlt);
+         if (alt != null && (alt.port != m1.port || !alt.ip.equals(m1.ip))) {
+            VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined Symmetric (remap {}:{} -> {}:{})",
+               m1.ip, m1.port, alt.ip, alt.port);
+            return StunProbe.NatType.SYMMETRIC;
          }
       }
+      // 重采样映射不变，或备用目的地都不可达：归入端口受限锥型（可打洞的一档）。
+      VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined PortRestrictedCone (remap stable at port {})", m1.port);
+      return StunProbe.NatType.PORT_RESTRICTED_CONE;
+   }
+
+   /** 解析 OTHER-ADDRESS（0x802C，RFC 5780）；没有则 null。 */
+   private static StunProbe.MappedAddress parseOtherAddress(byte[] data, byte[] originalRequest) {
+      if (data.length < 20) {
+         return null;
+      }
+      int msgLen = ((data[2] & 255) << 8 | data[3] & 255);
+      int maxMsgLen = data.length - 20;
+      if (msgLen > maxMsgLen) {
+         msgLen = maxMsgLen;
+      }
+      int offset = 20;
+      while (offset + 4 <= data.length && offset - 20 < msgLen) {
+         int attrType = (data[offset] & 255) << 8 | data[offset + 1] & 255;
+         int attrLen = (data[offset + 2] & 255) << 8 | data[offset + 3] & 255;
+         if (offset + 4 + attrLen > data.length) {
+            break;
+         }
+         if (attrType == 0x802C) {
+            return parseXorMappedAddress(data, offset, attrLen, originalRequest);
+         }
+         offset += 4 + attrLen;
+         if (attrLen % 4 != 0) {
+            offset += 4 - attrLen % 4;
+         }
+      }
+      return null;
    }
 
    private static StunProbe.NatType detectNatType(List<StunProbe.StunServerResult> results) {
@@ -865,7 +943,7 @@ public class StunProbe {
             }
 
             rfc5780Tries++;
-            StunProbe.NatType rfc5780 = detectNatTypeWithRfc5780(socket, s.host, s.port, s.port + 1);
+            StunProbe.NatType rfc5780 = detectNatTypeWithRfc5780(socket, s.host, s.port);
             if (rfc5780 != null) {
                VoxLinkMod.LOGGER.info("[StunProbe] RFC5780 determined: {} -> {}", s.url, rfc5780.key);
                return rfc5780;

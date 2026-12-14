@@ -1,5 +1,6 @@
 package icu.wuhui.voxlink.network;
 
+import icu.wuhui.voxlink.compat.PlatformImpl;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.compat.ViaCompat;
 import icu.wuhui.voxlink.platform.Text;
@@ -147,7 +148,7 @@ public final class ConnectionHelper {
                   connecting.set(false);
                   clearConnectInitiated();
                   VoxLinkMod.LOGGER.error("[ConnectionHelper] Connection failed: {}", e.getMessage());
-                  String mode = roomInfo.getConnectionMode().toPlainString();
+                  String mode = PlatformImpl.resolveString(roomInfo.getConnectionMode());
                   sendError(
                      mc,
                      Component.translatable(
@@ -161,7 +162,7 @@ public final class ConnectionHelper {
             } else {
                connecting.set(false);
                clearConnectInitiated();
-               String mode = roomInfo.getConnectionMode().toPlainString();
+               String mode = PlatformImpl.resolveString(roomInfo.getConnectionMode());
                sendError(
                   mc,
                   Component.translatable(

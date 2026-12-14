@@ -42,6 +42,12 @@ public final class PunchProfileCtrl {
 
          puncher.setAuthKey(cm.activePunchAuthKey);
 
+         // 本会话发包计数: 只统计注入过 sink 的 puncher, 不共享进程全局量
+
+         puncher.setSendCounter(cm::addSessionPunchSent);
+
+         puncher.setOnFirstSweepDone(cm::markFirstSweepDone);
+
       }
 
    }
@@ -323,6 +329,8 @@ public final class PunchProfileCtrl {
 
                })
 
+               .thenCompose(v -> prefetchTurnNodeProbe(cm))
+
             : CompletableFuture.completedFuture(null);
 
       } else {
@@ -331,6 +339,18 @@ public final class PunchProfileCtrl {
 
       }
 
+   }
+   /** 叠加: 拉节点列表并探测。 */
+   static CompletableFuture<Void> prefetchTurnNodeProbe(ConnectionManager cm) {
+      CompletableFuture<Void> f = icu.wuhui.voxlink.network.TurnRelayClient.fetchNodeList(cm.signalingClient)
+         .thenCompose(icu.wuhui.voxlink.network.TurnRelayClient::probeNodesCached)
+         .thenAccept(rs -> VoxLinkMod.LOGGER.info("[Connection] TURN prefetch probe done nodes={}", rs != null ? rs.size() : 0))
+         .exceptionally(e -> {
+            VoxLinkMod.LOGGER.warn("[Connection] TURN prefetch probe failed: {}", e.getMessage());
+            return null;
+         });
+      cm.relayPrefetchFuture = f;
+      return f;
    }
    static boolean sameIpFamily(String a, String b) {
       if (a == null || b == null) {

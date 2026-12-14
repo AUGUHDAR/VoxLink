@@ -35,7 +35,6 @@ public class SignalingClient {
    private static final int LOG_BODY_MAX_LEN = 500;
    private static final int HEARTBEAT_TIMEOUT_MS = 8000;
    private static final int HEARTBEAT_RETRY_DELAY_SEC = 2;
-   private static final String RPC_PATH = "/rpc.php";
    private static final Map<String, String> ACTION_TO_ROUTE = Map.ofEntries(
       Map.entry("create_room", "/room/create"),
       Map.entry("update_room", "/room/update"),
@@ -77,42 +76,69 @@ public class SignalingClient {
    private String getRpcBaseUrl() {
       String url = this.config.getServerUrl();
       if (url != null && !url.isBlank()) {
-         VoxLinkMod.LOGGER.debug("[SignalingClient] serverUrl config: {}", url);
-         return url.contains("route=") ? url : url.replaceAll("/+$", "") + "/?route=";
+         // 服务端已移除 .php 入口：老配置里残留的 index.php/api.php/rpc.php 一律剥掉，
+         // 只保留 scheme+host+路径前缀，统一改走 /?route= 寻址。
+         String normalized = stripLegacyPhpSuffix(url);
+         VoxLinkMod.LOGGER.debug("[SignalingClient] serverUrl config: {} (normalized: {})", url, normalized);
+         return normalized.contains("route=") ? normalized : normalized.replaceAll("/+$", "") + "/?route=";
       } else {
          VoxLinkMod.LOGGER.error("[SignalingClient] serverUrl is empty");
          return "";
       }
    }
 
-   private String buildPath(String action) {
-      String baseUrl = this.getRpcBaseUrl();
-      if (baseUrl.contains("route=")) {
-         String route = ACTION_TO_ROUTE.getOrDefault(action, "/" + action);
-         return baseUrl + route;
-      } else {
-         return baseUrl + "/rpc.php";
+   /**
+    * 剥掉 URL 路径末尾的 .php 文件名（如 /index.php、/api.php、/rpc.php），
+    * 并清理随之产生的尾部斜杠。query/fragment 原样保留。
+    * 例：https://h/api/index.php?x=1 → https://h/api?x=1
+    */
+   static String stripLegacyPhpSuffix(String url) {
+      if (url == null || url.isEmpty()) {
+         return url;
       }
+      int schemeEnd = url.indexOf("://");
+      int searchFrom = schemeEnd < 0 ? 0 : schemeEnd + 3;
+      int queryStart = url.indexOf('?', searchFrom);
+      int fragmentStart = url.indexOf('#', searchFrom);
+      int tailStart = url.length();
+      if (queryStart >= 0 && queryStart < tailStart) {
+         tailStart = queryStart;
+      }
+      if (fragmentStart >= 0 && fragmentStart < tailStart) {
+         tailStart = fragmentStart;
+      }
+      String head = url.substring(0, tailStart);
+      String tail = url.substring(tailStart);
+      int lastSlash = head.lastIndexOf('/');
+      if (lastSlash < searchFrom) {
+         return url;
+      }
+      String fileName = head.substring(lastSlash + 1);
+      if (!fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".php")) {
+         return url;
+      }
+      String stripped = head.substring(0, lastSlash);
+      // 只剩 scheme://host 时不要留尾斜杠（后面会自己补 /?route=）
+      return stripped + tail;
+   }
+
+   private String buildPath(String action) {
+      // 服务端已移除 .php 入口（保留 rpc.php 仅为兼容更老的客户端）。
+      // 本端恒定走 route= 寻址，不再拼任何 .php 路径。
+      String baseUrl = this.getRpcBaseUrl();
+      String route = ACTION_TO_ROUTE.getOrDefault(action, "/" + action);
+      return baseUrl + route;
    }
 
    private String buildGetPath(String action, String queryParams) {
       String baseUrl = this.getRpcBaseUrl();
-      if (baseUrl.contains("route=")) {
-         String route = ACTION_TO_ROUTE.getOrDefault(action, "/" + action);
-         String url = baseUrl + route;
-         if (queryParams != null && !queryParams.isEmpty()) {
-            url = url + "&" + queryParams;
-         }
-
-         return url;
-      } else {
-         String url = baseUrl + "/rpc.php?action=" + action;
-         if (queryParams != null && !queryParams.isEmpty()) {
-            url = url + "&" + queryParams;
-         }
-
-         return url;
+      String route = ACTION_TO_ROUTE.getOrDefault(action, "/" + action);
+      String url = baseUrl + route;
+      if (queryParams != null && !queryParams.isEmpty()) {
+         url = url + "&" + queryParams;
       }
+
+      return url;
    }
 
    public SignalingClient(VoxLinkConfig config) {
@@ -402,19 +428,37 @@ public class SignalingClient {
       return this.post(this.buildPath("check_port"), body);
    }
 
+   /**
+    * 不带 token 的便捷重载：转发到带 token 的完整实现，token 传空（服务端视为匿名候选）。
+    *
+    * <p>历史形态这里只写了 6 参、却把自己委托给"6 参 + caps"，参数个数对不上，
+    * 实际上是一段无法编译的悬空实现。调用方（UdpPunchEngine）传的是 7 参
+    * （clientId, code, natType, ip, port, relayEnabled, caps）——即不带 token 但带 caps，
+    * 本重载与之精确对应。
+    */
    public CompletableFuture<SignalingClient.ApiResponse> registerRelayPeer(
-      String clientId, String roomCode, String natType, String mappedIp, int mappedPort, boolean relayEnabled
+      String clientId, String roomCode, String natType, String mappedIp, int mappedPort, boolean relayEnabled, String caps
    ) {
-      return this.registerRelayPeer(clientId, roomCode, natType, mappedIp, mappedPort, relayEnabled, "");
+      return this.registerRelayPeer(clientId, roomCode, "", natType, mappedIp, mappedPort, relayEnabled, caps);
    }
 
    /** v3 全局候选池：caps=能力标记（如 relayMuxV1），服务端按此过滤全局候选；空=不上报。 */
+   /**
+    * 注册为全局候选中继。
+    *
+    * <p>{@code token} 必传：房主的候选身份是保留字 {@code host-<CODE>}，服务端只在该房间
+    * hostToken 校验通过时才允许这种写法（否则一律 INVALID_FIELDS，房主永远进不了候选池）。
+    * 房客传自己的 clientToken 同样用于证明归属。
+    */
    public CompletableFuture<SignalingClient.ApiResponse> registerRelayPeer(
-      String clientId, String roomCode, String natType, String mappedIp, int mappedPort, boolean relayEnabled, String caps
+      String clientId, String roomCode, String token, String natType, String mappedIp, int mappedPort, boolean relayEnabled, String caps
    ) {
       JsonObject body = new JsonObject();
       body.addProperty("clientId", clientId);
       body.addProperty("roomCode", roomCode);
+      if (token != null && !token.isEmpty()) {
+         body.addProperty("token", token);
+      }
       body.addProperty("natType", natType);
       body.addProperty("mappedIp", mappedIp);
       body.addProperty("mappedPort", mappedPort);

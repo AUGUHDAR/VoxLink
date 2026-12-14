@@ -106,9 +106,10 @@ public class VoxLinkConfig {
                 if (config.serverUrl == null || config.serverUrl.isEmpty()) {
                     config.serverUrl = DEFAULT_SERVER_URL;
                 }
-                if (config.serverUrl.contains("index.php")) {
-                    LOGGER.warn("Detected legacy URL format: {}, reset to default", config.serverUrl);
-                    config.serverUrl = DEFAULT_SERVER_URL;
+                if (VoxLinkConfig.legacyPhpSuffix(config.serverUrl) != null) {
+                    String stripped = VoxLinkConfig.legacyPhpSuffix(config.serverUrl);
+                    LOGGER.warn("Detected legacy .php URL: {}, stripped to {}", config.serverUrl, stripped);
+                    config.serverUrl = stripped;
                 }
                 //debounce 旧版配置(无configVersion或<1)强制relayEnabled=true 覆盖显式false
                 int fileVer = root.has("configVersion") ? root.get("configVersion").getAsInt() : 0;
@@ -145,6 +146,40 @@ public class VoxLinkConfig {
         } finally {
             try { Files.deleteIfExists(tmpPath); } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * Service no longer serves .php entry points. If serverUrl path ends with a
+     * .php file name (index.php/api.php/rpc.php ...), return the URL with that
+     * segment stripped; otherwise return null (no migration needed).
+     * e.g. https://h/api/index.php?x=1 -> https://h/api?x=1
+     */
+    static String legacyPhpSuffix(String url) {
+       if (url == null || url.isEmpty()) {
+          return null;
+       }
+       int schemeEnd = url.indexOf("://");
+       int searchFrom = schemeEnd < 0 ? 0 : schemeEnd + 3;
+       int queryStart = url.indexOf('?', searchFrom);
+       int fragmentStart = url.indexOf('#', searchFrom);
+       int tailStart = url.length();
+       if (queryStart >= 0 && queryStart < tailStart) {
+          tailStart = queryStart;
+       }
+       if (fragmentStart >= 0 && fragmentStart < tailStart) {
+          tailStart = fragmentStart;
+       }
+       String head = url.substring(0, tailStart);
+       String tail = url.substring(tailStart);
+       int lastSlash = head.lastIndexOf('/');
+       if (lastSlash < searchFrom) {
+          return null;
+       }
+       String fileName = head.substring(lastSlash + 1);
+       if (!fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".php")) {
+          return null;
+       }
+       return head.substring(0, lastSlash) + tail;
     }
 
     private void validate() {

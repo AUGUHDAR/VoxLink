@@ -350,6 +350,30 @@ public class TurnRelayClient {
       return n.maxSessions > 0 ? (double) n.sessions / (double) n.maxSessions : 0.0;
    }
 
+   /** 探测结果缓存: 预热与真正建 TURN 复用同一次 RTT 测量, 避免重复 8 节点×3 ping。 */
+   private static volatile List<ProbeResult> probeCache = null;
+   private static volatile long probeCacheAtMs = 0L;
+   private static final long PROBE_CACHE_TTL_MS = 60_000L;
+
+   public static CompletableFuture<List<ProbeResult>> probeNodesCached(List<NodeInfo> nodes) {
+      List<ProbeResult> cached = probeCache;
+      if (cached != null && !cached.isEmpty() && System.currentTimeMillis() - probeCacheAtMs < PROBE_CACHE_TTL_MS) {
+         return CompletableFuture.completedFuture(cached);
+      }
+      return probeNodes(nodes).thenApply(rs -> {
+         if (rs != null && !rs.isEmpty()) {
+            probeCache = rs;
+            probeCacheAtMs = System.currentTimeMillis();
+         }
+         return rs;
+      });
+   }
+
+   public static void invalidateProbeCache() {
+      probeCache = null;
+      probeCacheAtMs = 0L;
+   }
+
    public static CompletableFuture<List<ProbeResult>> probeNodes(List<NodeInfo> nodes) {
       List<NodeInfo> candidates = nodes;
       if (nodes.size() > PROBE_MAX_NODES) {

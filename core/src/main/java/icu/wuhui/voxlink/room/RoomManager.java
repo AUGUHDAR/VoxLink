@@ -206,6 +206,8 @@ public class RoomManager {
                RoomManager.RoomState state = this.currentRoom.get();
                if (state != null && state != PENDING && state.roomInfo != null) {
                   state.roomInfo.setNatType(natType);
+                  // 开房即预收集映射并保活, 房客到达时端口已就绪
+                  this.connectionManager.startHostPortPrecollect(state);
 
                   try {
                      this.signalingClient
@@ -322,7 +324,8 @@ public class RoomManager {
                if (!response.success) {
                   if (TRANSIENT_ERRORS.contains(response.error)) {
                      this.currentRoom.compareAndSet(PENDING, null);
-                     throw new RoomManager.TransientException(response.error + ": " + response.message);
+                     throw new RoomManager.TransientException(
+                        response.error + ": " + response.message, Math.max(0, response.retryAfter));
                   }
 
                   this.currentRoom.compareAndSet(PENDING, null);
@@ -684,6 +687,9 @@ public class RoomManager {
             });
          }
 
+         // 信令往返期间先把反打 socket 备好, offer 到达即可直接打
+         this.connectionManager.prearmJoinerSocket();
+
          return this.signalingClient
             .joinRoom(normalizedCode, password)
             .thenApply(
@@ -691,8 +697,10 @@ public class RoomManager {
                   if (!response.success) {
                      if (TRANSIENT_ERRORS.contains(response.error)) {
                         this.currentRoom.compareAndSet(PENDING, null);
-                        VoxLinkMod.LOGGER.warn("[joinRoom] transient failure {}: {} (retryable)", response.error, response.message);
-                        throw new RoomManager.TransientException(response.error + ": " + response.message);
+                        VoxLinkMod.LOGGER.warn("[joinRoom] transient failure {}: {} (retryable, retryAfter={}s)",
+                           new Object[]{response.error, response.message, response.retryAfter});
+                        throw new RoomManager.TransientException(
+                           response.error + ": " + response.message, Math.max(0, response.retryAfter));
                      }
 
                      this.currentRoom.compareAndSet(PENDING, null);
@@ -911,6 +919,11 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
    }
 
    private void cleanupRoomResources() {
+      try {
+         this.connectionManager.stopHostPortPrecollect();
+         this.connectionManager.stopJoinerPrearm();
+      } catch (Exception e) {
+      }
       try {
          this.connectionManager.clearActiveHolePunchers();
       } catch (Exception e) {
@@ -1816,12 +1829,17 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
 
          for (JsonElement element : signals) {
             if (element.isJsonObject()) {
-               JsonObject signal = element.getAsJsonObject();
-               String sigType = signal.has("type") ? signal.get("type").getAsString() : "unknown";
-               VoxLinkMod.LOGGER.info("[RoomManager] Signal dispatch: type={}, from={}", sigType, signal.has("from") ? signal.get("from").getAsString() : "?");
-               this.handleSignal(signal);
-               if (signal.has("timestamp") && !signal.get("timestamp").isJsonNull()) {
-                  this.signalPollTimestamp.accumulateAndGet(signal.get("timestamp").getAsLong(), Math::max);
+               // 单条信号异常不得中断整批: 畸形 caps/more 曾让后续信号全部丢失
+               try {
+                  JsonObject signal = element.getAsJsonObject();
+                  String sigType = asStringOr(signal, "type", "unknown");
+                  VoxLinkMod.LOGGER.info("[RoomManager] Signal dispatch: type={}, from={}", sigType, asStringOr(signal, "from", "?"));
+                  this.handleSignal(signal);
+                  if (signal.has("timestamp") && !signal.get("timestamp").isJsonNull()) {
+                     this.signalPollTimestamp.accumulateAndGet(signal.get("timestamp").getAsLong(), Math::max);
+                  }
+               } catch (Exception e) {
+                  VoxLinkMod.LOGGER.warn("[RoomManager] Malformed signal ignored: {}", e.getMessage());
                }
             }
          }
@@ -1831,6 +1849,18 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
          }
 
          this.recoverSignalPollInterval();
+      }
+   }
+
+   /** 取字符串字段; 非 primitive 一律按缺省处理(防 getAsString 抛异常)。 */
+   static String asStringOr(JsonObject o, String key, String def) {
+      if (o == null || !o.has(key) || o.get(key).isJsonNull() || !o.get(key).isJsonPrimitive()) {
+         return def;
+      }
+      try {
+         return o.get(key).getAsString();
+      } catch (Exception e) {
+         return def;
       }
    }
 
@@ -1894,10 +1924,17 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
             case "mods_request":
                icu.wuhui.voxlink.modsync.ModSyncManifestService.onModsRequest(data);
                break;
+            case "mods_fetch_request":
+               icu.wuhui.voxlink.modsync.ModSyncManifestService.onFetchRequest(data);
+               break;
+            case "mods_fetch_done":
+               icu.wuhui.voxlink.modsync.TurnModsClient.onFetchDone(data);
+               break;
             case "holepunch_offer":
                this.connectionManager.handleHolePunchOffer(from, data);
                break;
             case "holepunch_mapped":
+               this.connectionManager.markHostTrickleMapped(data);
                this.connectionManager.handleHolepunchMapped(from, data);
                break;
             case "holepunch_answer":
@@ -2242,8 +2279,16 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
    }
 
    static class TransientException extends RuntimeException {
+      /** 服务端 Retry-After 秒数；0=未提供。限流窗口是分钟级，按固定短退避重试只会再撞同一堵墙。 */
+      final int retryAfterSec;
+
       TransientException(String message) {
+         this(message, 0);
+      }
+
+      TransientException(String message, int retryAfterSec) {
          super(message);
+         this.retryAfterSec = retryAfterSec;
       }
    }
 }

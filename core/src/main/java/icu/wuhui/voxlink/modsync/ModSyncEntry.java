@@ -5,6 +5,13 @@ import com.google.gson.JsonObject;
 
 /** 清单条目：一个房主侧必装 mod 的可下载描述（跨 WS/HTTP JSON 传递）。 */
 public final class ModSyncEntry {
+   /** 来源标记：Modrinth 认到。 */
+   public static final String SOURCE_MR = "mr";
+   /** 来源标记：CurseForge 认到。 */
+   public static final String SOURCE_CF = "cf";
+   /** 来源标记：MR/CF 都认不到，只能房主直传（界面须风险提示）。 */
+   public static final String SOURCE_HOST = "host";
+
    public String projectId = "";
    public String slug = "";
    public String title = "";
@@ -26,6 +33,8 @@ public final class ModSyncEntry {
    /** 该版本支持的加载器与 MC 版本（供房客侧判断能否直接用该文件）。 */
    public java.util.List<String> loaders = new java.util.ArrayList<>();
    public java.util.List<String> gameVersions = new java.util.ArrayList<>();
+   /** 来源标记：mr/cf/host（房客检索后填写；空=未标记，老客户端兼容）。 */
+   public String sourceKind = "";
 
    public static ModSyncEntry fromVersion(JsonObject version, JsonObject project) {
       ModSyncEntry e = new ModSyncEntry();
@@ -105,6 +114,31 @@ public final class ModSyncEntry {
       return e;
    }
 
+   /**
+    * unknownMods 对象条目 → 条目：带 sha1/size 时房客可拼出节点直传地址。
+    * 兼容旧格式（字符串）由调用方分流到 {@link #fromFileName}。
+    */
+   public static ModSyncEntry fromUnknownObject(JsonObject o) {
+      ModSyncEntry e = new ModSyncEntry();
+      e.fileName = str(o, "fileName");
+      e.sha1 = str(o, "sha1");
+      e.size = o.has("size") && o.get("size").isJsonPrimitive() ? o.get("size").getAsLong() : 0L;
+      e.title = str(o, "title");
+      // jar 内元数据识别出的 mod id：房客检索时可直接按它搜（比文件名准）
+      e.slug = str(o, "modId");
+      if (e.title.isBlank()) {
+         e.title = guessTitleFromFileName(e.fileName);
+      }
+
+      if (e.title.isBlank()) {
+         e.title = e.fileName;
+      }
+
+      // 未在 MR/CF 认到：来源标记为房主直传，界面据此做风险提示
+      e.sourceKind = SOURCE_HOST;
+      return e;
+   }
+
    /** 手动条目 MR 兜底：搜索 hit 或 project 元数据 → 条目；version 为 null 时仅元数据。 */
    public static ModSyncEntry fromMetaAndVersion(JsonObject meta, JsonObject version) {
       ModSyncEntry e = new ModSyncEntry();
@@ -163,6 +197,10 @@ public final class ModSyncEntry {
       JsonArray gv = new JsonArray();
       gameVersions.forEach(gv::add);
       o.add("gameVersions", gv);
+      if (!sourceKind.isEmpty()) {
+         o.addProperty("sourceKind", sourceKind);
+      }
+
       return o;
    }
 
@@ -184,6 +222,7 @@ public final class ModSyncEntry {
       e.size = o.has("size") && o.get("size").isJsonPrimitive() ? o.get("size").getAsLong() : 0L;
       e.loaders = strList(o, "loaders");
       e.gameVersions = strList(o, "gameVersions");
+      e.sourceKind = str(o, "sourceKind");
       return e;
    }
 

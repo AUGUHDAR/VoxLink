@@ -1,5 +1,6 @@
 package icu.wuhui.voxlink.ui;
 
+import icu.wuhui.voxlink.compat.PlatformImpl;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.network.ConnectionHelper;
 import icu.wuhui.voxlink.network.LogUploadManager;
@@ -604,8 +605,8 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
                         if (mc.screen == AttemptingJoinScreen.this) {
                            Text connModex = roomInfo.getConnectionMode();
                            String failReason;
-                           if (roomInfo.isConnectionFailed() && connModex != null && !connModex.toPlainString().isEmpty()) {
-                              failReason = connModex.toPlainString();
+                           if (roomInfo.isConnectionFailed() && connModex != null && !PlatformImpl.resolveString(connModex).isEmpty()) {
+                              failReason = PlatformImpl.resolveString(connModex);
                            } else if (handshakeTimeout) {
                               failReason = Component.translatable("voxlink.connection.timeout_retry").getString();
                            } else {
@@ -623,13 +624,13 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
                   }
 
                   Text connMode = roomInfo.getConnectionMode();
-                  if (connMode != null && !connMode.toPlainString().isEmpty()) {
+                  if (connMode != null && !PlatformImpl.resolveString(connMode).isEmpty()) {
                      mc.execute(
                         () -> {
                            if (mc.screen == AttemptingJoinScreen.this) {
                               if (!AttemptingJoinScreen.this.voxlinkFinal) {
                                  long now = System.currentTimeMillis();
-                                 String newText = connMode.toPlainString();
+                                 String newText = PlatformImpl.resolveString(connMode);
                                  if (!newText.equals(AttemptingJoinScreen.this.voxlinkStatusText)
                                     && now - AttemptingJoinScreen.this.voxlinkStatusLastUpdate < 2000L) {
                                     return;
@@ -756,10 +757,10 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
       String line2 = null;
       int line2Color = VoxLinkColors.WARNING;
       if (turnStatus != null) {
-         line2 = turnStatus.toPlainString();
+         line2 = PlatformImpl.resolveString(turnStatus);
          line2Color = cm.isTurnActive() ? VoxLinkColors.SUCCESS : VoxLinkColors.WARNING;
       } else if (relayProgress != null) {
-         line2 = relayProgress.toPlainString();
+         line2 = PlatformImpl.resolveString(relayProgress);
       } else if (!this.terracottaStatusText.isEmpty()) {
          line2 = Component.translatable("voxlink.dual.terracotta_label").getString() + ": " + this.terracottaStatusText;
          line2Color = this.terracottaStatusColor;

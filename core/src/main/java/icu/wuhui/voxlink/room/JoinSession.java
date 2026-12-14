@@ -350,11 +350,14 @@ public final class JoinSession {
          
                cm.showConnectFailedFinal(state, "voxlink.connection.peer_cancelled");
          
-               ClientThread.runOnClientThread(
-         
-                  () -> ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable("voxlink.connection.peer_cancelled"))))
-         
-               ;
+               // 过程类消息: 房主静默, 仅日志
+               if (state.roomInfo.isHost()) {
+                  VoxLinkMod.LOGGER.info("[Connection] peer_cancelled chat suppressed on host");
+               } else {
+                  ClientThread.runOnClientThread(
+                     () -> ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable("voxlink.connection.peer_cancelled"))))
+                  ;
+               }
          
             }
          

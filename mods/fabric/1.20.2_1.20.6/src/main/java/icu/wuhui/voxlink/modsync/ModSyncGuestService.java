@@ -474,10 +474,13 @@ public final class ModSyncGuestService {
          }
       }
 
-      // 未知模组：房主侧在 MR 查不到的 jar，无自动下载渠道 → 结构化条目（模组条展示/复制）
+      // 未知模组：房主侧在 MR 查不到的 jar。新格式为对象（带 sha1/size，可走节点直传），
+      // 旧格式为纯文件名（仅展示/复制，向后兼容）。
       if (manifest.has("unknownMods") && manifest.get("unknownMods").isJsonArray()) {
          for (var el : manifest.getAsJsonArray("unknownMods")) {
-            if (el.isJsonPrimitive()) {
+            if (el.isJsonObject()) {
+               out.manualEntries.add(ModSyncEntry.fromUnknownObject(el.getAsJsonObject()));
+            } else if (el.isJsonPrimitive()) {
                out.manualEntries.add(ModSyncEntry.fromFileName(el.getAsString()));
             }
          }

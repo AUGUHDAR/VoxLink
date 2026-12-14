@@ -131,6 +131,8 @@ public class RoomInfo {
    private volatile String hostLocalIp = null;
    private volatile String joinerLocalIp = null;
    private volatile String myMappedIp = null;
+   private volatile String myMappedIpV4 = null;
+   private volatile String myMappedIpV6 = null;
    private volatile int myMappedPort = 0;
    private volatile String terracottaCode = null;
    private final ConcurrentHashMap<String, RoomInfo.PeerInfo> peerMap = new ConcurrentHashMap<>();
@@ -138,6 +140,16 @@ public class RoomInfo {
    private volatile boolean everHadPeer = false;
    private volatile int hostProtocolVersion = 0;
    private volatile Set<String> hostCapabilities = Collections.emptySet();
+
+   /** 清空所有对端映射地址（实验室强制中继用）。 */
+   public void clearPeerMappedAddresses() {
+      for (RoomInfo.PeerInfo info : this.peerMap.values()) {
+         if (info != null) {
+            info.mappedIp = null;
+            info.mappedPort = 0;
+         }
+      }
+   }
 
    public void addOrUpdatePeer(String clientId, String natType, String mappedIp, int mappedPort) {
       RoomInfo.PeerInfo info = this.peerMap.computeIfAbsent(clientId, id -> new RoomInfo.PeerInfo(id));
@@ -640,8 +652,35 @@ public class RoomInfo {
       return this.myMappedIp;
    }
 
+   /** 同时保存 v4/v6 映射; 单值字段取与房主同族者, 无同族则保留首个。 */
    public void setMyMappedIp(String myMappedIp) {
       this.myMappedIp = myMappedIp;
+      if (myMappedIp == null) {
+         return;
+      }
+      if (myMappedIp.indexOf(58) >= 0) {
+         this.myMappedIpV6 = myMappedIp;
+      } else {
+         this.myMappedIpV4 = myMappedIp;
+      }
+   }
+
+   /** 与房主同族的本端映射地址; 无同族时回退到任一可用值。 */
+   public String getMyMappedIpForFamily(String hostIp) {
+      boolean hostV6 = hostIp != null && hostIp.indexOf(58) >= 0;
+      String same = hostV6 ? this.myMappedIpV6 : this.myMappedIpV4;
+      if (same != null) {
+         return same;
+      }
+      return this.myMappedIpV4 != null ? this.myMappedIpV4 : this.myMappedIpV6;
+   }
+
+   public String getMyMappedIpV4() {
+      return this.myMappedIpV4;
+   }
+
+   public String getMyMappedIpV6() {
+      return this.myMappedIpV6;
    }
 
    public int getMyMappedPort() {

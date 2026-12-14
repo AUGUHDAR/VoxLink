@@ -11,18 +11,14 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Modrinth API v2 最小客户端（公开只读接口 + CDN 下载）。
@@ -34,18 +30,13 @@ public final class ModrinthClient {
    /** MCIM 镜像（PCL 同款）：国内直连 MR 慢且不稳，镜像短超时优先、官方兜底。 */
    private static final String MIRROR_API = "https://mod.mcimirror.top/modrinth/v2";
    private static final String MIRROR_PREFIX = "https://mod.mcimirror.top";
-   private static final Duration MIRROR_TIMEOUT = Duration.ofSeconds(8);
+   /** 镜像超时收紧到 4s：实测 8s 会把整批检索拖到 30s 以上。 */
+   private static final Duration MIRROR_TIMEOUT = Duration.ofSeconds(4);
    private static final String USER_AGENT = "VoxLink/" + voxlinkVersion() + " (modsync)";
    private static final int CHUNK = 64;
    private static final Duration TIMEOUT = Duration.ofSeconds(20);
-   /** 等待响应头（含重定向）的最长时间。 */
-   private static final long HEADER_TIMEOUT_MS = 15000L;
-   private static final long MAX_DOWNLOAD_BYTES = 512L * 1024 * 1024;
-   /** 弱网/国内网络下载退化：最大尝试次数。顺序为 直连原URL、直连重试(新建连接)、走自建代理。 */
-   public static final int MAX_ATTEMPTS = 2;
-   /** 尝试间退避：第 1 次后 1s、第 2 次后 3s。 */
-   private static final long BACKOFF_MS_1 = 1000L;
-   private static final long BACKOFF_MS_2 = 3000L;
+   /** 分块并发度：镜像/官方各自独立连接，4 路足以跑满带宽且不触发限流。 */
+   private static final int CHUNK_CONCURRENCY = 4;
    private static volatile HttpClient http;
 
    private ModrinthClient() {
@@ -78,79 +69,150 @@ public final class ModrinthClient {
       return c;
    }
 
-   /** sha1 → version JSON；MR 不认识的哈希在返回 map 中缺席。 */
+   /** sha1 → version JSON；MR 不认识的哈希在返回 map 中缺席。分块并发。 */
    public static Map<String, JsonObject> versionsFromSha1(List<String> sha1List) throws IOException, InterruptedException {
-      Map<String, JsonObject> out = new HashMap<>();
-      for (int from = 0; from < sha1List.size(); from += CHUNK) {
-         List<String> chunk = sha1List.subList(from, Math.min(sha1List.size(), from + CHUNK));
-         JsonObject body = new JsonObject();
-         JsonArray arr = new JsonArray();
-         chunk.forEach(arr::add);
-         body.add("hashes", arr);
-         body.addProperty("algorithm", "sha1");
-         JsonObject resp;
-         try {
-            resp = postJson(apiUrls("/version_files"), body.toString());
-         } catch (InterruptedException ie) {
-            throw ie;
-         } catch (Exception e) {
-            // 分块网络失败只损失该块（落入 unknownMods），不作废整张清单（实证 MXZD5N：单块超时全清单报废）
-            ModSyncLog.warn("version_files chunk failed ({} hashes): {}", chunk.size(), e.getMessage());
-            continue;
-         }
-         if (resp == null) {
-            continue;
-         }
+      return versionsFromSha1Detailed(sha1List).versions;
+   }
 
-         for (Map.Entry<String, JsonElement> e : resp.entrySet()) {
-            if (e.getValue().isJsonObject()) {
-               out.put(e.getKey(), e.getValue().getAsJsonObject());
-            }
-         }
+   /** 带失败块数：>0 表示结果不完整，调用方据此拒绝落缓存（否则部分失败清单被永久复用）。 */
+   public static VersionLookup versionsFromSha1Detailed(List<String> sha1List) throws IOException, InterruptedException {
+      Map<String, JsonObject> out = new ConcurrentHashMap<>();
+      java.util.concurrent.atomic.AtomicInteger failedChunks = new java.util.concurrent.atomic.AtomicInteger();
+      if (sha1List == null || sha1List.isEmpty()) {
+         return new VersionLookup(out, 0);
       }
 
+      // 先切块，再 4 路并发；单块失败只损失该块（落入 unknownMods），不作废整张清单
+      List<List<String>> chunks = new ArrayList<>();
+      for (int from = 0; from < sha1List.size(); from += CHUNK) {
+         chunks.add(new ArrayList<>(sha1List.subList(from, Math.min(sha1List.size(), from + CHUNK))));
+      }
+
+      List<java.util.concurrent.CompletableFuture<Void>> futures = new ArrayList<>();
+      for (List<String> chunk : chunks) {
+         futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+            JsonObject body = new JsonObject();
+            JsonArray arr = new JsonArray();
+            chunk.forEach(arr::add);
+            body.add("hashes", arr);
+            body.addProperty("algorithm", "sha1");
+            try {
+               JsonObject resp = postJson(apiUrls("/version_files"), body.toString());
+               if (resp == null) {
+                  failedChunks.incrementAndGet();
+                  return;
+               }
+
+               for (Map.Entry<String, JsonElement> e : resp.entrySet()) {
+                  if (e.getValue().isJsonObject()) {
+                     out.put(e.getKey(), e.getValue().getAsJsonObject());
+                  }
+               }
+            } catch (InterruptedException ie) {
+               Thread.currentThread().interrupt();
+               failedChunks.incrementAndGet();
+            } catch (Exception e) {
+               failedChunks.incrementAndGet();
+               ModSyncLog.warn("version_files chunk failed ({} hashes): {}", chunk.size(), e.getMessage());
+            }
+         }, resolvePool()));
+      }
+
+      waitAll(futures);
+      return new VersionLookup(out, failedChunks.get());
+   }
+
+   /** 版本反查结果 + 失败块数（失败块里的 jar 会误落 unknownMods）。 */
+   public static final class VersionLookup {
+      public final Map<String, JsonObject> versions;
+      public final int failedChunks;
+
+      VersionLookup(Map<String, JsonObject> versions, int failedChunks) {
+         this.versions = versions;
+         this.failedChunks = failedChunks;
+      }
+
+      public boolean complete() {
+         return this.failedChunks == 0;
+      }
+   }
+
+   /** projectId → project JSON。分块并发。 */
+   public static Map<String, JsonObject> projectsByIds(Set<String> ids) throws IOException, InterruptedException {
+      Map<String, JsonObject> out = new ConcurrentHashMap<>();
+      if (ids == null || ids.isEmpty()) {
+         return out;
+      }
+
+      List<String> list = new ArrayList<>(ids);
+      List<List<String>> chunks = new ArrayList<>();
+      for (int from = 0; from < list.size(); from += CHUNK) {
+         chunks.add(new ArrayList<>(list.subList(from, Math.min(list.size(), from + CHUNK))));
+      }
+
+      List<java.util.concurrent.CompletableFuture<Void>> futures = new ArrayList<>();
+      for (List<String> chunk : chunks) {
+         futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < chunk.size(); i++) {
+               if (i > 0) {
+                  sb.append(',');
+               }
+
+               sb.append('"').append(chunk.get(i)).append('"');
+            }
+
+            sb.append(']');
+            try {
+               java.util.List<String> urls = apiUrls("/projects?ids=" + URLEncoder.encode(sb.toString(), StandardCharsets.UTF_8));
+               JsonArray arr = getJsonArray(urls);
+               if (arr == null) {
+                  return;
+               }
+
+               for (JsonElement el : arr) {
+                  if (el.isJsonObject() && el.getAsJsonObject().has("id")) {
+                     out.put(el.getAsJsonObject().get("id").getAsString(), el.getAsJsonObject());
+                  }
+               }
+            } catch (InterruptedException ie) {
+               Thread.currentThread().interrupt();
+            } catch (Exception e) {
+               ModSyncLog.warn("projects chunk failed ({} ids): {}", chunk.size(), e.getMessage());
+            }
+         }, resolvePool()));
+      }
+
+      waitAll(futures);
       return out;
    }
 
-   /** projectId → project JSON。 */
-   public static Map<String, JsonObject> projectsByIds(Set<String> ids) throws IOException, InterruptedException {
-      Map<String, JsonObject> out = new HashMap<>();
-      List<String> list = new ArrayList<>(ids);
-      for (int from = 0; from < list.size(); from += CHUNK) {
-         List<String> chunk = list.subList(from, Math.min(list.size(), from + CHUNK));
-         StringBuilder sb = new StringBuilder("[");
-         for (int i = 0; i < chunk.size(); i++) {
-            if (i > 0) {
-               sb.append(',');
-            }
+   /** 分块并发池（固定 4 线程，daemon）。 */
+   private static java.util.concurrent.ExecutorService resolvePool() {
+      return CHUNK_POOL;
+   }
 
-            sb.append('"').append(chunk.get(i)).append('"');
-         }
+   private static final java.util.concurrent.ExecutorService CHUNK_POOL =
+      java.util.concurrent.Executors.newFixedThreadPool(CHUNK_CONCURRENCY, r -> {
+         Thread t = new Thread(r, "VoxLink-MR-Chunk");
+         t.setDaemon(true);
+         return t;
+      });
 
-         sb.append(']');
-         java.util.List<String> urls = apiUrls("/projects?ids=" + URLEncoder.encode(sb.toString(), StandardCharsets.UTF_8));
-         JsonArray arr;
-         try {
-            arr = getJsonArray(urls);
-         } catch (InterruptedException ie) {
-            throw ie;
-         } catch (Exception e) {
-            // 分块失败降级：元数据缺失由调用方 fail-open 处理，不作废整批
-            ModSyncLog.warn("projects chunk failed ({} ids): {}", chunk.size(), e.getMessage());
-            continue;
-         }
-         if (arr == null) {
-            continue;
+   /** 等所有分块完成；中断即整体上抛（保持可取消语义）。 */
+   private static void waitAll(List<java.util.concurrent.CompletableFuture<Void>> futures) throws InterruptedException {
+      try {
+         java.util.concurrent.CompletableFuture.allOf(
+            futures.toArray(new java.util.concurrent.CompletableFuture[0])).get();
+      } catch (java.util.concurrent.ExecutionException ee) {
+         // 单块异常已在任务内吞掉并记日志；这里只处理中断
+      } catch (InterruptedException ie) {
+         for (java.util.concurrent.CompletableFuture<Void> f : futures) {
+            f.cancel(true);
          }
 
-         for (JsonElement el : arr) {
-            if (el.isJsonObject() && el.getAsJsonObject().has("id")) {
-               out.put(el.getAsJsonObject().get("id").getAsString(), el.getAsJsonObject());
-            }
-         }
+         throw ie;
       }
-
-      return out;
    }
 
    /** 指定项目在本端 MC 版本+加载器下的最新版本；无兼容版本返回 null。 */
@@ -198,249 +260,61 @@ public final class ModrinthClient {
     */
    public static long downloadVerified(String url, String expectedSha512, String expectedSha1, String fileName, Path modsDir,
                                        java.util.function.BooleanSupplier shouldAbort) throws IOException, InterruptedException {
-      ensureSafeFileName(fileName);
+      return downloadVerified(url, expectedSha512, expectedSha1, fileName, modsDir, shouldAbort, null, 0L);
+   }
 
-      StringBuilder errors = new StringBuilder();
-      HttpClient cli = client();
+   /**
+    * 下载到 mods 目录（完整签名，委托 {@link ModSegmentDownloader}）。
+    * 新下载器具备多源候选、分片并发、断点续传、慢速切换与源池测速。
+    *
+    * @param extraSources 额外候选源（如 TURN 中转地址），优先于镜像与官方
+    * @param expectedSize 期望大小；>0 时用于分片决策与最终校验
+    */
+   public static long downloadVerified(String url, String expectedSha512, String expectedSha1, String fileName, Path modsDir,
+                                       java.util.function.BooleanSupplier shouldAbort,
+                                       java.util.List<String> extraSources, long expectedSize) throws IOException, InterruptedException {
+      return downloadVerified(url, expectedSha512, expectedSha1, fileName, modsDir, shouldAbort,
+         extraSources, expectedSize, null);
+   }
 
-      for (int i = 0; i < MAX_ATTEMPTS; i++) {
-         if (shouldAbort.getAsBoolean()) {
-            throw new AbortedException(fileName);
-         }
-
-         // 尝试 0 走 MCIM 镜像（国内快），尝试 1 回官方 CDN
-         String attemptUrl = i == 0 ? mirrorDownloadUrl(url) : url;
-         try {
-            long bytes = doDownload(attemptUrl, cli, expectedSha512, expectedSha1, fileName, modsDir, shouldAbort);
-            return bytes;
-         } catch (AbortedException ae) {
-            throw ae; // 用户取消，立即上抛，不重试
-         } catch (PermanentHttpException pe) {
-            // 镜像层 4xx 不作数：还有官方尝试就换源，官方 4xx 才是永久失败
-            if (i < MAX_ATTEMPTS - 1 && !attemptUrl.equals(url)) {
-               continue;
-            }
-
-            throw pe;
-         } catch (IOException e) {
-            if (shouldAbort.getAsBoolean()) {
-               throw new AbortedException(fileName);
-            }
-            if (errors.length() > 0) {
-               errors.append(" | ");
-            }
-            errors.append(e.getMessage());
-         }
-
-         // 尝试间退避：第 1 次后 1s，第 2 次后 3s
-         if (i < MAX_ATTEMPTS - 1) {
-            long backoff = (i == 0) ? BACKOFF_MS_1 : BACKOFF_MS_2;
-            try {
-               Thread.sleep(backoff);
-            } catch (InterruptedException ie) {
-               Thread.currentThread().interrupt();
-               if (shouldAbort.getAsBoolean()) {
-                  throw new AbortedException(fileName);
-               }
+   /**
+    * 完整签名重载：额外带上跨文件共享的测速池。
+    *
+    * @param pool 同一批下载共用的源测速池；null 表示该文件单独建池
+    */
+   public static long downloadVerified(String url, String expectedSha512, String expectedSha1, String fileName, Path modsDir,
+                                       java.util.function.BooleanSupplier shouldAbort,
+                                       java.util.List<String> extraSources, long expectedSize,
+                                       ModDownloadSource.Pool pool) throws IOException, InterruptedException {
+      ModSegmentDownloader.Request req = new ModSegmentDownloader.Request(url, fileName, modsDir);
+      req.expectedSha512 = expectedSha512 == null ? "" : expectedSha512;
+      req.expectedSha1 = expectedSha1 == null ? "" : expectedSha1;
+      req.expectedSize = expectedSize;
+      req.shouldAbort = shouldAbort == null ? () -> false : shouldAbort;
+      req.pool = pool;
+      // 中继的单文件上限：超出时下载器直接把它排除在候选外，
+      // 避免「慢 → 切中继 → 413 → 候选耗尽 → 彻底失败」。
+      req.extraSourceMaxBytes = TurnModsClient.MAX_FILE_BYTES;
+      if (extraSources != null) {
+         for (String s : extraSources) {
+            if (s != null && !s.isBlank()) {
+               req.extraSources.add(s);
             }
          }
       }
 
-      // 全部尝试失败：错误简述拼接，最终 message 前缀 MODRINTH:
-      String msg = errors.length() > 0 ? errors.toString() : "all attempts failed";
-      throw new IOException("MODRINTH: " + msg);
+      try {
+         return ModSegmentDownloader.download(req);
+      } catch (ModSegmentDownloader.AbortedException ae) {
+         // 统一异常类型：调用方一律 catch AbortedException，取消不能被当成下载失败
+         throw new AbortedException(fileName);
+      }
    }
 
    /** 旧 5 参重载：无 sha1 期望，保留二进制兼容。 */
    public static long downloadVerified(String url, String expectedSha512, String fileName, Path modsDir,
                                        java.util.function.BooleanSupplier shouldAbort) throws IOException, InterruptedException {
       return downloadVerified(url, expectedSha512, null, fileName, modsDir, shouldAbort);
-   }
-
-   /**
-    * 单次下载尝试：先写 .part，校验哈希后原子改名。
-    * 可中断版：sendAsync + 轮询 shouldAbort——点"取消下载"要在秒级内掐断底层连接，
-    * 而不是等当前阻塞的 read/connect 慢慢超时（手机网络上 connect 超时 10s 就够让人以为卡死）。
-    *
-    * @return 实际写入并通过校验的字节数
-    * @throws AbortedException 当 shouldAbort 返回 true 被主动取消
-    */
-   private static long doDownload(String url, HttpClient cli, String expectedSha512, String expectedSha1, String fileName, Path modsDir,
-                                  java.util.function.BooleanSupplier shouldAbort) throws IOException, InterruptedException {
-      ensureSafeFileName(fileName);
-
-      HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-         .header("User-Agent", USER_AGENT)
-         .timeout(TIMEOUT)
-         .GET()
-         .build();
-      java.util.concurrent.CompletableFuture<HttpResponse<java.io.InputStream>> future =
-         cli.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
-
-      // 阶段1：等待响应头（含重定向跟随），期间随时可取消
-      long headerDeadline = System.currentTimeMillis() + HEADER_TIMEOUT_MS;
-      HttpResponse<java.io.InputStream> resp;
-      while (true) {
-         if (shouldAbort.getAsBoolean()) {
-            future.cancel(true);
-            throw new AbortedException(fileName);
-         }
-
-         try {
-            resp = future.get(200L, java.util.concurrent.TimeUnit.MILLISECONDS);
-            break;
-         } catch (java.util.concurrent.TimeoutException te) {
-            if (System.currentTimeMillis() > headerDeadline) {
-               future.cancel(true);
-               throw new IOException("HTTP headers timeout for " + fileName);
-            }
-         } catch (java.util.concurrent.ExecutionException ee) {
-            throw asIo(ee, fileName);
-         }
-      }
-
-      if (resp.statusCode() == 429) {
-         // 429：留给外层重试（按 Retry-After 退避）；不上抛 permanent
-         throw new IOException("HTTP 429 for " + fileName);
-      }
-
-      if (resp.statusCode() / 100 == 4 || resp.body() == null) {
-         // 4xx（除 429）：永久失败，调用方不应重试
-         throw new PermanentHttpException("HTTP " + resp.statusCode() + " for " + fileName);
-      }
-
-      if (resp.statusCode() / 100 != 2) {
-         throw new IOException("HTTP " + resp.statusCode() + " for " + fileName);
-      }
-
-      // Content-Length 预检：响应头已声明超限就拒绝写盘，连 .part 都不创建
-      java.util.Optional<String> clen = resp.headers().firstValue("Content-Length");
-      if (clen.isPresent()) {
-         try {
-            long declared = Long.parseLong(clen.get().trim());
-            if (declared > MAX_DOWNLOAD_BYTES) {
-               throw new IOException("declared Content-Length " + declared + " exceeds limit for " + fileName);
-            }
-         } catch (NumberFormatException nfe) {
-            // 解析失败忽略，按流式上限兜底
-         }
-      }
-
-      Path target = modsDir.resolve(fileName);
-      // 唯一 .part：并发/残留写入不再互相踩踏
-      Path part = modsDir.resolve(fileName + "." + System.nanoTime() + ".part");
-      MessageDigest sha512;
-      MessageDigest sha1;
-      try {
-         sha512 = MessageDigest.getInstance("SHA-512");
-         sha1 = MessageDigest.getInstance("SHA-1");
-      } catch (Exception e) {
-         throw new IOException("hash algorithm unavailable", e);
-      }
-
-      long total = 0L;
-      // 取消监视线程：read() 阻塞时也能在 150ms 内掐断（cancel(true) 会关闭底层连接，
-      // 阻塞中的 read 立刻抛 IOException）。没有它，"取消下载"在手机网络弱连接下形同虚设。
-      final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
-      Thread cancelWatch = new Thread(() -> {
-         while (!done.get() && !future.isDone()) {
-            if (shouldAbort.getAsBoolean()) {
-               future.cancel(true);
-               return;
-            }
-
-            try {
-               Thread.sleep(150L);
-            } catch (InterruptedException ie) {
-               return;
-            }
-         }
-      }, "VoxLink-DL-CancelWatch");
-      cancelWatch.setDaemon(true);
-      cancelWatch.start();
-
-      boolean abortedFlag = false;
-      IOException ioFailure = null;
-      try (java.io.InputStream in = resp.body()) {
-         try (var out = Files.newOutputStream(part)) {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-               total += n;
-               if (total > MAX_DOWNLOAD_BYTES) {
-                  future.cancel(true);
-                  throw new IOException("file too large: " + fileName);
-               }
-
-               sha512.update(buf, 0, n);
-               sha1.update(buf, 0, n);
-               out.write(buf, 0, n);
-            }
-         }
-      } catch (IOException e) {
-         if (shouldAbort.getAsBoolean()) {
-            abortedFlag = true;
-         } else {
-            ioFailure = e;
-         }
-      } finally {
-         done.set(true);
-         future.cancel(true);
-      }
-
-      if (abortedFlag || shouldAbort.getAsBoolean()) {
-         quietDelete(part);
-         throw new AbortedException(fileName);
-      }
-
-      if (ioFailure != null) {
-         quietDelete(part);
-         throw ioFailure;
-      }
-
-      // 校验：sha512 优先；缺失则回退到 sha1；都缺失放行（兼容老调用方）
-      String actualSha512 = hex(sha512);
-      String actualSha1 = hex(sha1);
-      boolean sha512Wanted = expectedSha512 != null && !expectedSha512.isBlank();
-      boolean sha1Wanted = expectedSha1 != null && !expectedSha1.isBlank();
-      if (sha512Wanted) {
-         if (!actualSha512.equalsIgnoreCase(expectedSha512)) {
-            quietDelete(part);
-            throw new IOException("sha512 mismatch: " + fileName);
-         }
-      } else if (sha1Wanted) {
-         if (!actualSha1.equalsIgnoreCase(expectedSha1)) {
-            quietDelete(part);
-            throw new IOException("sha1 mismatch: " + fileName);
-         }
-      } else {
-         ModSyncLog.warn("no expected hash for {}; skipping verification", fileName);
-      }
-
-      // 原子改名：优先 ATOMIC_MOVE；失败短退避重试 3 次（杀软/占用锁瞬态）
-      IOException lastMove = null;
-      for (int mv = 0; mv < 3; mv++) {
-         try {
-            try {
-               Files.move(part, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException amns) {
-               Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-
-            return total;
-         } catch (IOException moveEx) {
-            lastMove = moveEx;
-            try {
-               Thread.sleep(150L << mv);
-            } catch (InterruptedException ie) {
-               Thread.currentThread().interrupt();
-               break;
-            }
-         }
-      }
-
-      quietDelete(part);
-      throw lastMove != null ? lastMove : new IOException("move failed: " + fileName);
    }
 
    /** 用户主动取消专用异常：调用方按"静默回到选择界面"处理，不当失败刷红。 */
@@ -455,11 +329,6 @@ public final class ModrinthClient {
       PermanentHttpException(String msg) {
          super(msg);
       }
-   }
-
-   private static IOException asIo(java.util.concurrent.ExecutionException ee, String fileName) {
-      Throwable c = ee.getCause() != null ? ee.getCause() : ee;
-      return c instanceof IOException ioe ? ioe : new IOException(c.toString() + " for " + fileName);
    }
 
    /** 项目是否为"纯服务端"模组（房客无需安装）。 */
@@ -634,66 +503,7 @@ public final class ModrinthClient {
       return ids;
    }
 
-   /** MR CDN / forgecdn → MCIM 镜像；其余原样返回（PCL 同款映射）。 */
-   private static String mirrorDownloadUrl(String url) {
-      if (url == null) {
-         return url;
-      }
-
-      if (url.startsWith("https://cdn.modrinth.com/")) {
-         return MIRROR_PREFIX + "/" + url.substring("https://cdn.modrinth.com/".length());
-      }
-
-      try {
-         URI u = URI.create(url);
-         String host = u.getHost() == null ? "" : u.getHost();
-         boolean cfCdn = host.equals("edge.forgecdn.net") || host.equals("mediafilez.forgecdn.net")
-            || host.equals("media.forgecdn.net") || host.endsWith("-service.overwolf.wtf");
-         if (cfCdn) {
-            return MIRROR_PREFIX + (u.getPath() == null ? "" : u.getPath())
-               + (u.getQuery() == null || u.getQuery().isEmpty() ? "" : "?" + u.getQuery());
-         }
-      } catch (Exception ignored) {
-      }
-
-      return url;
-   }
-
    private static String escape(String s) {
       return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"");
-   }
-
-   private static String hex(MessageDigest digest) {
-      StringBuilder sb = new StringBuilder(digest.getDigestLength() * 2);
-      for (byte b : digest.digest()) {
-         sb.append(Character.forDigit(b >> 4 & 15, 16)).append(Character.forDigit(b & 15, 16));
-      }
-
-      return sb.toString();
-   }
-
-   private static void quietDelete(Path p) {
-      try {
-         Files.deleteIfExists(p);
-      } catch (IOException ignored) {
-      }
-   }
-
-   /** 防御性 fileName 消毒：主要由调用方负责，这里兜一道防路径穿越/非法字符。 */
-   private static void ensureSafeFileName(String fileName) throws IOException {
-      if (fileName == null || fileName.isBlank()) {
-         throw new IOException("unsafe fileName: empty");
-      }
-
-      if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\") || fileName.contains(":")) {
-         throw new IOException("unsafe fileName: " + fileName);
-      }
-
-      for (int i = 0; i < fileName.length(); i++) {
-         char c = fileName.charAt(i);
-         if (c < 0x20 || c == 0x7F) {
-            throw new IOException("unsafe fileName (control char): " + fileName);
-         }
-      }
    }
 }

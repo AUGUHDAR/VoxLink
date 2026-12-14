@@ -2,6 +2,7 @@ package icu.wuhui.voxlink.room;
 
 import com.google.gson.JsonObject;
 import icu.wuhui.voxlink.network.PunchAuth;
+import icu.wuhui.voxlink.network.PunchParams;
 import icu.wuhui.voxlink.network.UdpHolePuncher;
 import icu.wuhui.voxlink.network.AddressBlacklist;
 import java.util.ArrayList;
@@ -429,11 +430,37 @@ public final class TurnCarrier {
       }
    }
    static void startTurnBgMonitor(ConnectionManager cm, RoomManager.RoomState state) {
+      // 黄金期复用前台打洞系统
+      GoldenPunch.start(cm, state);
+   }
+
+   /** 退役的弱后台打洞（单 socket / 只打主映射 / 5s 超时 / 每 30s 一次）; 保留仅供回退。 */
+   static void startTurnBgMonitorLegacy(ConnectionManager cm, RoomManager.RoomState state) {
       if (cm.turnBgMonitorTask != null || cm.turnP2pGivenUp) {
          return;
       }
 
       cm.turnBgDeadlineMs = System.currentTimeMillis() + 600_000L;
+      cm.turnSwitchRollbacks.set(0);
+      // 2s 早打: 可取消且校验会话身份
+      final long earlyEpoch = cm.turnSessionEpoch.get();
+      final ReliableUdpTransport earlyTransport = cm.turnTransport;
+      cm.turnEarlyPunchTask = cm.scheduler.schedule(() -> {
+         try {
+            if (cm.turnSessionEpoch.get() != earlyEpoch) {
+               return;
+            }
+            if (cm.roomManager.currentRoom.get() != state) {
+               return;
+            }
+            if (!cm.turnSwitchedToP2p && cm.turnTransport != null
+               && cm.turnTransport == earlyTransport && cm.turnTransport.isConnected()) {
+               attemptBgDirectPunch(cm, state);
+            }
+         } catch (Exception e) {
+            VoxLinkMod.LOGGER.debug("[Turn] early bg punch error: {}", e.getMessage());
+         }
+      }, 2L, TimeUnit.SECONDS);
       cm.turnBgMonitorTask = cm.scheduler.scheduleAtFixedRate(() -> {
          try {
             if (cm.turnSwitchedToP2p) {
@@ -476,6 +503,13 @@ public final class TurnCarrier {
          f.cancel(false);
          cm.turnBgMonitorTask = null;
       }
+      ScheduledFuture<?> early = cm.turnEarlyPunchTask;
+      if (early != null) {
+         early.cancel(false);
+         cm.turnEarlyPunchTask = null;
+      }
+      // 拆除时黄金期必须同停
+      GoldenPunch.cancel(cm);
    }
    static void attemptBgPlayerRelay(ConnectionManager cm, RoomManager.RoomState state) {
       JsonObject data = new JsonObject();
@@ -544,67 +578,175 @@ public final class TurnCarrier {
          return;
       }
 
-      if (cm.turnBgMonitorTask == null || cm.turnP2pGivenUp || cm.turnSwitchedToP2p) {
+      // 旧守卫依赖 turnBgMonitorTask（只在已退役的 legacy 监视器里赋值，恒 null），
+      // 会让本方法对一切输入静默返回 → 房主收不到 turn_bg_punch、黄金期房主侧打洞永不发生。
+      // 黄金期由前台周期驱动，必须放行。
+      if (!cm.goldenPunchActive && (cm.turnBgMonitorTask == null || cm.turnP2pGivenUp || cm.turnSwitchedToP2p)) {
          return;
       }
 
       String ip = data.has("ip") ? data.get("ip").getAsString() : null;
       int port = data.has("port") ? data.get("port").getAsInt() : 0;
       if (ip != null && port > 0) {
-         startBgDirectPuncher(cm, state, ip, port);
+         // 黄金期目标由前台周期决定
+         if (cm.goldenPunchActive) {
+            VoxLinkMod.LOGGER.debug("[GoldenPunch] turn_bg_punch ignored (foreground cycle owns targets)");
+         } else {
+            startBgDirectPuncher(cm, state, ip, port);
+         }
       }
    }
    static void onBgDirectPath(ConnectionManager cm, RoomManager.RoomState state, DatagramSocket socket, InetSocketAddress addr) {
+      onBgDirectPathVia(cm, state, cm.turnTransport, socket, addr, "TURN");
+   }
+
+   /**
+    * 中继期打穿直连的统一升级入口（TURN 与玩家中继共用）。
+    *
+    * 旧实现里 `connectionWon` 一旦为 true（中继建好就算"已连接"），
+    * 打洞成功回调的 `compareAndSet(false,true)` 必然失败 → socket 被直接关掉丢弃，
+    * 于是"中继承载期间继续打直连、打穿切回 P2P"整体不生效。
+    * 这里把中继承载期的打穿改成挂次要路径 + 观察 + 提升（既有完整链路），
+    * 打穿即平滑升级，不需要断线。
+    *
+    * @return true=已接管该 socket（升级流程启动）；false=不可升级，调用方按原逻辑处理
+    */
+   static boolean onBgDirectPathVia(ConnectionManager cm, RoomManager.RoomState state,
+                                    ReliableUdpTransport carrier, DatagramSocket socket,
+                                    InetSocketAddress addr, String label) {
+      if (carrier == null || !carrier.isConnected()) {
+         return false;
+      }
+      // 已有待切路径则保留先到者
+      if (carrier.getSecondaryPath() != null) {
+         try {
+            socket.close();
+         } catch (Exception e) {
+         }
+         return true;
+      }
+      // 闸门只在真正接上 secondary 时占用
       if (!cm.turnBgPunchWon.compareAndSet(false, true)) {
          try {
             socket.close();
          } catch (Exception e) {
          }
-         return;
+         return true;
       }
 
-      ReliableUdpTransport t = cm.turnTransport;
-      if (t == null || !t.isConnected()) {
-         try {
-            socket.close();
-         } catch (Exception e) {
-         }
-         return;
-      }
-
-      VoxLinkMod.LOGGER.info("[Turn] bg direct path established: {}, observing stability", addr);
-      t.addSecondaryPath(socket, addr, null);
+      VoxLinkMod.LOGGER.info("[{}] bg direct path established: {}, observing stability", label, addr);
+      carrier.addSecondaryPath(socket, addr, null);
+      startTurnSwitchWatch(cm, state, carrier);
+      return true;
+   }
+   static void startTurnSwitchWatch(ConnectionManager cm, RoomManager.RoomState state, ReliableUdpTransport transport) {
+      cancelTurnSwitchWatch(cm);
       cm.turnSwitchStreak.set(0);
+      cm.turnSwitchDataStreak.set(0);
       cm.turnSwitchWatchTask = cm.scheduler.scheduleAtFixedRate(() -> {
          try {
-            ReliableUdpTransport transport = cm.turnTransport;
-            if (transport == null) {
+            ReliableUdpTransport t = cm.turnTransport;
+            if (t == null || t != transport) {
                cancelTurnSwitchWatch(cm);
                return;
             }
-
-            long lastRx = transport.getSecondaryLastRxMs();
-            boolean alive = lastRx > 0L && System.currentTimeMillis() - lastRx < 2000L;
-            if (alive) {
-               int streak = cm.turnSwitchStreak.incrementAndGet();
-               if (streak >= 20) {
-                  cancelTurnSwitchWatch(cm);
-                  transport.promoteSecondaryPath();
-                  cm.scheduler.schedule(() -> {
-                     try {
-                        transport.dropInactivePath();
-                     } catch (Exception e) {
-                     }
-
-                     finishTurnRelease(cm, state);
-                  }, 11L, TimeUnit.SECONDS);
-                  VoxLinkMod.LOGGER.info("[Turn] smooth switch to direct P2P done, releasing TURN in 11s");
-               }
-            } else {
-               cm.turnSwitchStreak.set(0);
+            long now = System.currentTimeMillis();
+            int streak = PathSwitchPolicy.nextStreak(cm.turnSwitchStreak.get(), t.getSecondaryEvidenceRxMs(), now);
+            cm.turnSwitchStreak.set(streak);
+            int dataStreak = PathSwitchPolicy.nextDataStreak(cm.turnSwitchDataStreak.get(), t.getSecondaryLastDataRxMs(), now);
+            cm.turnSwitchDataStreak.set(dataStreak);
+            if (streak >= PathSwitchPolicy.PROMOTE_STREAK || dataStreak >= PathSwitchPolicy.FAST_STREAK) {
+               cancelTurnSwitchWatch(cm);
+               t.promoteSecondaryPath();
+               VoxLinkMod.LOGGER.info("[Turn] smooth switch to direct P2P done (data={}, evid={}), standby {}ms",
+                  dataStreak, streak, TURN_STANDBY_MS);
+               startTurnStandbyWatch(cm, state, t);
             }
          } catch (Exception e) {
             VoxLinkMod.LOGGER.debug("[Turn] switch watch error: {}", e.getMessage());
+         }
+      }, 1L, 1L, TimeUnit.SECONDS);
+   }
+   /** 热备窗口常量。 */
+   static final long TURN_STANDBY_MS = PathSwitchPolicy.STANDBY_MS;
+
+   static void cancelTurnStandbyWatch(ConnectionManager cm) {
+      ScheduledFuture<?> f = cm.turnStandbyWatchTask;
+      if (f != null) {
+         f.cancel(false);
+         cm.turnStandbyWatchTask = null;
+      }
+   }
+
+   /** 热备30s, 不健康则回退。 */
+   /**
+    * 只退役玩家中继（载具 + 中继转发会话），绝不动已提升的直连桥。
+    * 与 RelayOrchestrator.stopRelay 的区别：后者会 P2PBridge.disconnect() 全拆。
+    */
+   static void releasePlayerRelayCarrier(ConnectionManager cm) {
+      cm.manualRelayInProgress = false;
+      cm.clearRelayTracking();
+      try {
+         RelayBridge.getInstance(cm.scheduler).stopAllRelays();
+      } catch (Exception e) {
+      }
+      RoomManager.RoomState state = cm.roomManager.currentRoom.get();
+      if (state != null && state != RoomManager.PENDING) {
+         state.roomInfo.setUsingRelay(false);
+      }
+      ReliableUdpTransport t = cm.activeUdpTransports.remove("relay_cone");
+      if (t != null) {
+         try {
+            t.close();
+         } catch (Exception e) {
+         }
+      }
+   }
+
+   static void startTurnStandbyWatch(ConnectionManager cm, RoomManager.RoomState state, ReliableUdpTransport transport) {
+      cancelTurnStandbyWatch(cm);
+      final long promoteMs = System.currentTimeMillis();
+      // 承载类型决定提升后释放谁：TURN 走 TURN 释放链；玩家中继要关自己的中继会话。
+      final boolean carryingIsTurn = (cm.turnTransport == transport);
+      cm.turnStandbyWatchTask = cm.scheduler.scheduleAtFixedRate(() -> {
+         try {
+            // 承载校验：TURN 场景比 turnTransport，玩家中继场景比 joiner 承载
+            ReliableUdpTransport live = carryingIsTurn ? cm.turnTransport : P2PBridge.getJoinerCarrier();
+            if (live != transport || transport == null || !transport.isConnected()) {
+               cancelTurnStandbyWatch(cm);
+               return;
+            }
+            long now = System.currentTimeMillis();
+            int act = PathSwitchPolicy.standbyAction(
+               promoteMs, now, transport.getPrimaryLastRxMs(), transport.getPrimaryLastDataRxMs(),
+               transport.getPrimaryLastProbeRxMs(), transport.getLastSendMs(), transport.getSecondaryLastDataRxMs());
+            if (act == PathSwitchPolicy.ACT_ROLLBACK) {
+               cancelTurnStandbyWatch(cm);
+               if (transport.rollbackPrimaryPath()) {
+                  int rb = cm.turnSwitchRollbacks.incrementAndGet();
+                  VoxLinkMod.LOGGER.warn("[Turn] P2P standby rollback at {}ms (n={}), TURN kept", now - promoteMs, rb);
+                  if (PathSwitchPolicy.canRetrySwitch(rb) && transport.getSecondaryPath() != null) {
+                     transport.restartSecondaryProbe();
+                     startTurnSwitchWatch(cm, state, transport);
+                  }
+               }
+               return;
+            }
+            if (act == PathSwitchPolicy.ACT_RELEASE) {
+               cancelTurnStandbyWatch(cm);
+               if (carryingIsTurn) {
+                  releaseTurnAfterStandby(cm, state, transport);
+                  VoxLinkMod.LOGGER.info("[Turn] standby window passed, primary healthy, TURN released");
+               } else {
+                  // 玩家中继：直连已提升并稳定，只退役中继载具本身。
+                  // 不能用 cm.stopRelay()：它在 isUsingRelay() 时会 P2PBridge.disconnect()，
+                  // 会把刚提升的直连桥一起拆掉（审计点名的坑）。
+                  releasePlayerRelayCarrier(cm);
+                  VoxLinkMod.LOGGER.info("[GoldenPunch] standby window passed, primary healthy, player relay released");
+               }
+            }
+         } catch (Exception e) {
+            VoxLinkMod.LOGGER.debug("[Turn] standby watch error: {}", e.getMessage());
          }
       }, 1L, 1L, TimeUnit.SECONDS);
    }
@@ -622,9 +764,13 @@ public final class TurnCarrier {
          return;
       }
 
+      // 复用前台打洞: 多端口预测, 单轮时长与前台一致
+      PunchParams hsParams = PunchParams.fromProfile(cm.punchProfile());
+      hsParams.timeoutMs = Math.min(hsParams.timeoutMs, RelayOrchestrator.PLAYER_RELAY_ROUND_MS);
+      puncher.setPunchParams(hsParams);
       puncher
-         .punch(relayIp, relayPort)
-         .orTimeout(10L, TimeUnit.SECONDS)
+         .punchWithPortPrediction(relayIp, relayPort, cm.punchProfile().joinerMultiPortRange)
+         .orTimeout(RelayOrchestrator.PLAYER_RELAY_ROUND_MS + 2000L, TimeUnit.MILLISECONDS)
          .thenAccept(result -> {
             if (result.isSuccess() && cm.isTurnActive() && cm.turnHotstandbyTransport == null) {
                puncher.markSocketTransferred();
@@ -664,9 +810,7 @@ public final class TurnCarrier {
          return;
       }
 
-      ClientThread.runOnClientThread(() -> {
-         ChatSink.chat(Text.translatable("voxlink.turn.standby"));
-      });
+      VoxLinkMod.LOGGER.info("[Turn] turn_stby from {} (process message, chat suppressed on host)", from);
    }
    static void cancelTurnSwitchWatch(ConnectionManager cm) {
       ScheduledFuture<?> f = cm.turnSwitchWatchTask;
@@ -675,12 +819,32 @@ public final class TurnCarrier {
          cm.turnSwitchWatchTask = null;
       }
    }
+   /**
+    * 热备期满后的释放: 必须先让 stdTurn 发出 Refresh(0), 再关 socket。
+    * 顺序反了(先 drop)会让 Refresh 发在已关闭 socket 上, 分配泄漏到服务端默认寿命。
+    */
+   static void releaseTurnAfterStandby(ConnectionManager cm, RoomManager.RoomState state, ReliableUdpTransport transport) {
+      StdTurnClient.StdTurnSession stdSession = cm.stdTurnSession;
+      cm.stdTurnSession = null;
+      if (stdSession != null) {
+         StdTurnClient.close(stdSession);
+         VoxLinkMod.LOGGER.info("[Turn] stdTurn allocation closed before socket drop");
+      }
+      if (transport != null) {
+         try {
+            transport.dropInactivePath();
+         } catch (Exception e) {
+         }
+      }
+      finishTurnRelease(cm, state);
+   }
    static void finishTurnRelease(ConnectionManager cm, RoomManager.RoomState state) {
       cm.turnSessionEpoch.incrementAndGet();
       cm.turnSwitchedToP2p = true;
       cancelTurnBgMonitor(cm);
       cancelTurnKeepalive(cm);
       cancelHotstandbyKeepalive(cm);
+      cancelTurnStandbyWatch(cm);
       TurnRelayClient.TurnSession session = cm.turnSession;
       cm.turnSession = null;
       if (session != null) {
@@ -708,6 +872,13 @@ public final class TurnCarrier {
       } catch (Exception e) {
       }
 
+      StdTurnClient.StdTurnSession stdSession = cm.stdTurnSession;
+      cm.stdTurnSession = null;
+      if (stdSession != null) {
+         StdTurnClient.close(stdSession);
+         VoxLinkMod.LOGGER.info("[Turn] stdTurn allocation closed on release");
+      }
+
       state.roomInfo.setUsingRelay(false);
       state.roomInfo.setConnectionMode(Text.translatable("voxlink.turn.switched_p2p"));
    }
@@ -724,6 +895,7 @@ public final class TurnCarrier {
       cm.turnInProgress = false;
       cancelTurnBgMonitor(cm);
       cancelTurnSwitchWatch(cm);
+      cancelTurnStandbyWatch(cm);
       cancelTurnKeepalive(cm);
       TurnRelayClient.TurnSession session = cm.turnSession;
       cm.turnSession = null;
@@ -831,6 +1003,7 @@ public final class TurnCarrier {
    static void teardownTurnQuietly(ConnectionManager cm) {
       try {
          cm.turnSessionEpoch.incrementAndGet();
+         cm.turnSwitchRollbacks.set(0);
          cancelTurnBgMonitor(cm);
          cancelTurnKeepalive(cm);
          cancelHotstandbyKeepalive(cm);
@@ -842,13 +1015,14 @@ public final class TurnCarrier {
 
          ReliableUdpTransport old = cm.turnTransport;
          cm.turnTransport = null;
-         if (old != null) {
-            old.close();
-         }
+         // 必须先 Refresh(0) 再关 socket
          StdTurnClient.StdTurnSession stdSession = cm.stdTurnSession;
          cm.stdTurnSession = null;
          if (stdSession != null) {
             StdTurnClient.close(stdSession);
+         }
+         if (old != null) {
+            old.close();
          }
 
          ReliableUdpTransport standby = cm.turnHotstandbyTransport;
@@ -871,6 +1045,7 @@ public final class TurnCarrier {
    static void cleanupTurnQuietly(ConnectionManager cm) {
       try {
          cm.turnSessionEpoch.incrementAndGet();
+         cm.turnSwitchRollbacks.set(0);
          cancelTurnBgMonitor(cm);
          cancelTurnSwitchWatch(cm);
          cancelTurnKeepalive(cm);
@@ -884,16 +1059,16 @@ public final class TurnCarrier {
          // 对齐 teardownTurnQuietly: 置 null 不 close 会让传输内部重传/心跳任务继续空转
          ReliableUdpTransport staleTransport = cm.turnTransport;
          cm.turnTransport = null;
+         StdTurnClient.StdTurnSession stdSession = cm.stdTurnSession;
+         cm.stdTurnSession = null;
+         if (stdSession != null) {
+            StdTurnClient.close(stdSession);
+         }
          if (staleTransport != null) {
             try {
                staleTransport.close();
             } catch (Exception e) {
             }
-         }
-         StdTurnClient.StdTurnSession stdSession = cm.stdTurnSession;
-         cm.stdTurnSession = null;
-         if (stdSession != null) {
-            StdTurnClient.close(stdSession);
          }
          ReliableUdpTransport standby = cm.turnHotstandbyTransport;
          cm.turnHotstandbyTransport = null;
@@ -1029,11 +1204,13 @@ public final class TurnCarrier {
 
             ConnectionState.transitionTo(ConnectionState.STUN_PROBE, "ICE Restart " + attempt + "/3");
 
-            ClientThread.runOnClientThread(
-
-               () -> ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable("voxlink.connection.ice_restart")))
-
-            );
+                  if (state.roomInfo != null && state.roomInfo.isHost()) {
+               VoxLinkMod.LOGGER.info("[Turn] ice_restart chat suppressed on host (attempt={})", attempt);
+            } else {
+               ClientThread.runOnClientThread(
+                  () -> ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable("voxlink.connection.ice_restart")))
+               );
+            }
 
 
 

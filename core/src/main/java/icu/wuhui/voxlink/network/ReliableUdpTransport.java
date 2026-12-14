@@ -37,6 +37,15 @@ public class ReliableUdpTransport implements AutoCloseable {
    private static final byte TYPE_FEC_XOR = 9;
    private static final byte TYPE_RESTART = 10;
    private static final byte TYPE_VOICE = 11;
+   /** 路径探活（12=请求 13=应答），与 Rust `RUDP_TYPE_PATH_PROBE(_ACK)` 同号同格式。 */
+   private static final byte TYPE_PATH_PROBE = 12;
+   private static final byte TYPE_PATH_PROBE_ACK = 13;
+   private static final java.util.concurrent.atomic.AtomicLong PROBE_NONCE =
+      new java.util.concurrent.atomic.AtomicLong(0L);
+   /** 次路径探活间隔。 */
+   private static final long PROBE_INTERVAL_MS = 250L;
+   /** 次路径探活线程存活标志（换路径/关闭时置 false）。 */
+   private volatile java.util.concurrent.atomic.AtomicBoolean secondaryProbeAlive;
    private static final int FEC_GROUP_SIZE = 4;
    private static final int HEADER_SIZE = 11;
    private static final int PAYLOAD_LEN_SIZE = 2;
@@ -96,6 +105,8 @@ public class ReliableUdpTransport implements AutoCloseable {
    private volatile boolean running = true;
    private final AtomicBoolean connected = new AtomicBoolean(false);
    private volatile long lastRecvTime = System.currentTimeMillis();
+   /** 最近一次成功发出数据帧的时刻（0=从未）。平滑切换判据用"本端是否还在发包"。 */
+   private volatile long lastSendMs = 0L;
    private final AtomicBoolean closed = new AtomicBoolean(false);
    private volatile int writeState = 0;
    private static final int STATE_WRITABLE = 0;
@@ -336,6 +347,16 @@ public class ReliableUdpTransport implements AutoCloseable {
          this.pendingAcks.put(seq, new ReliableUdpTransport.PendingPacket(new byte[]{(byte)chan}, System.currentTimeMillis(), 0));
          this.sendDataPacket(seq, new byte[]{(byte)chan}, false);
       }
+   }
+
+   /**
+    * 载具跨会话复用：主流读侧消费一次 EOF 后复位对应标记。
+    * 只服务常驻桥场景（一条载具跨多条 MC 连接），默认关闭，其它路径语义不变。
+    */
+   private volatile boolean reusableMainStream = false;
+
+   public void enableReusableMainStream() {
+      this.reusableMainStream = true;
    }
 
    public ReliableUdpTransport(DatagramSocket socket, InetSocketAddress remoteAddress) {
@@ -688,6 +709,9 @@ public class ReliableUdpTransport implements AutoCloseable {
                      this.handleData(seq, ack, buf, packetLen);
                      path.rxCount++;
                      path.lastRxMs = System.currentTimeMillis();
+                     // 数据面收包时刻：快通道 promote 判据（nextDataStreak）的唯一数据源。
+                     // 此前只读不写，导致"对端已在此路发数据"永远判假、快通道恒不生效。
+                     path.lastDataRxMs = path.lastRxMs;
                      break;
                   case 4:
                      this.handleAck(ack);
@@ -733,6 +757,24 @@ public class ReliableUdpTransport implements AutoCloseable {
                   case 11:
                      this.handleVoice(buf, packetLen);
                      break;
+                  case TYPE_PATH_PROBE: {
+                     // 12：原路回 13（证明该路径双向可用）
+                     long nonce = readProbeNonce(buf);
+                     path.lastProbeRxMs = System.currentTimeMillis();
+                     path.rxCount++;
+                     sendPathProbeAck(path, nonce);
+                     break;
+                  }
+                  case TYPE_PATH_PROBE_ACK: {
+                     // 13：记探活应答，供 PathSwitchPolicy 判 promote
+                     long nonce = readProbeNonce(buf);
+                     if (path.isRecentProbeNonce(nonce)) {
+                        path.lastProbeAckMs = System.currentTimeMillis();
+                        path.probeAckCount++;
+                        path.rxCount++;
+                     }
+                     break;
+                  }
                }
             }
          } else {
@@ -1099,6 +1141,9 @@ public class ReliableUdpTransport implements AutoCloseable {
          System.arraycopy(payload, 0, data, 13, payload.length);
          byte[] framed = this.finalizeFrame(data);
          this.enqueueSend(framed);
+         // 平滑切换判据要区分"本端还在发数据"（在等对端回包=链路可疑）与"本端根本没发"
+         // （对端自然安静=不代表主路径坏了）。只认数据帧，不含 keepalive/FEC。
+         this.lastSendMs = System.currentTimeMillis();
          if (interleave && payload.length < 512 && this.running && !this.closed.get()) {
             byte[] dup = (byte[])framed.clone();
             this.scheduler.schedule(() -> this.enqueueSend(dup), 50L, TimeUnit.MILLISECONDS);
@@ -1431,7 +1476,43 @@ public class ReliableUdpTransport implements AutoCloseable {
       Thread t = new Thread(() -> this.recvPathLoop(path), "VoxLink-UdpRecv-Alt");
       t.setDaemon(true);
       t.start();
+      startSecondaryProbe(path);
       LOGGER.info("[ReliableUdp] secondary path added: {} (codec={})", addr, codec != null ? "turn" : "raw");
+   }
+
+   /**
+    * 次路径探活节拍：每 250ms 发一个 12，靠对端回的 13 积累"该路径双向可用"的证据。
+    * PathSwitchPolicy 的 promote 就是数这些应答拍数，没有它就永远不会切换。
+    */
+   private void startSecondaryProbe(UdpPath path) {
+      stopSecondaryProbe();
+      java.util.concurrent.atomic.AtomicBoolean alive =
+         new java.util.concurrent.atomic.AtomicBoolean(true);
+      this.secondaryProbeAlive = alive;
+      sendPathProbe(path, TYPE_PATH_PROBE);
+      Thread t = new Thread(() -> {
+         while (alive.get() && this.running && !this.closed.get()) {
+            try {
+               Thread.sleep(PROBE_INTERVAL_MS);
+            } catch (InterruptedException e) {
+               return;
+            }
+            if (this.secondaryPath != path) {
+               return;
+            }
+            sendPathProbe(path, TYPE_PATH_PROBE);
+         }
+      }, "VoxLink-AltProbe");
+      t.setDaemon(true);
+      t.start();
+   }
+
+   private void stopSecondaryProbe() {
+      java.util.concurrent.atomic.AtomicBoolean old = this.secondaryProbeAlive;
+      if (old != null) {
+         old.set(false);
+      }
+      this.secondaryProbeAlive = null;
    }
 
    public synchronized UdpPath getSecondaryPath() {
@@ -1454,6 +1535,144 @@ public class ReliableUdpTransport implements AutoCloseable {
       return s == null ? 0L : s.lastRxMs;
    }
 
+   // ===== 平滑切换（TURN→直连 热切）观测口 =====
+   // TurnCarrier.startTurnSwitchWatch / startTurnStandbyWatch 依赖这几个访问器做
+   // "是否该升级"与"升级后是否该回退"的判定。此前这些方法在本类上缺失，
+   // 调用方因此无法编译；数据源都在 UdpPath 的既有字段上，这里只做取数与转发。
+   // 次级路径不存在时统一返回 0（"从未"），让 PathSwitchPolicy 的 alive() 判假。
+
+   /** 次路径最近一次"切换证据"收包时刻（对端已在此路回包）。 */
+   public long getSecondaryEvidenceRxMs() {
+      UdpPath s = this.secondaryPath;
+      if (s == null) {
+         return 0L;
+      }
+      // 探活应答(13)本身就是"该路径双向可用"的直接证据：次路径上没有业务数据时
+      // 只靠 lastRxMs 会恒为 0，promote 永不成立。取两者较新者。
+      return Math.max(s.lastRxMs, s.lastProbeAckMs);
+   }
+
+   /** 次路径最近一次数据面收包时刻（快通道判据）。 */
+   public long getSecondaryLastDataRxMs() {
+      UdpPath s = this.secondaryPath;
+      return s == null ? 0L : s.lastDataRxMs;
+   }
+
+   /** 主路径最近一次有效收包时刻（0=从未）。 */
+   public long getPrimaryLastRxMs() {
+      UdpPath p = this.primaryPath;
+      return p == null ? 0L : p.lastRxMs;
+   }
+
+   /** 主路径最近一次数据面收包时刻。 */
+   public long getPrimaryLastDataRxMs() {
+      UdpPath p = this.primaryPath;
+      return p == null ? 0L : p.lastDataRxMs;
+   }
+
+   /** 主路径最近一次探活应答收包时刻（区分"只有探活还活着"与"真在收数据"）。 */
+   public long getPrimaryLastProbeRxMs() {
+      UdpPath p = this.primaryPath;
+      if (p == null) {
+         return 0L;
+      }
+      return p.lastProbeRxMs != 0L ? p.lastProbeRxMs : p.lastProbeAckMs;
+   }
+
+   /** 本会话最近一次发出数据帧的时刻（0=从未发送）。 */
+   public long getLastSendMs() {
+      return this.lastSendMs;
+   }
+
+   /**
+    * 回退：把当前 primary 降回 secondary、旧 secondary 提回 primary（promote 的逆操作）。
+    * 仅供 startTurnStandbyWatch 在"升级后主路径其实不通"时调用。返回是否真的回退了。
+    */
+   public synchronized boolean rollbackPrimaryPath() {
+      UdpPath sec = this.secondaryPath;
+      UdpPath pri = this.primaryPath;
+      if (sec == null || pri == null || sec == pri) {
+         return false;
+      }
+      this.primaryPath = sec;
+      this.secondaryPath = pri;
+      this.switchGraceUntilMs = System.currentTimeMillis() + 10000L;
+      LOGGER.warn("[ReliableUdp] path rolled back: {} -> {} (grace dual-send 10s)", pri.remoteAddress, sec.remoteAddress);
+      return true;
+   }
+
+   /** 回退后重新开启次路径探活（清理旧 nonce，避免把回退期的旧应答当新证据）。 */
+   /** 读探活帧 nonce（低 32 位在前，高 32 位在后，均大端）。 */
+   private static long readProbeNonce(byte[] buf) {
+      long low = readInt32(buf, 3) & 0xFFFFFFFFL;
+      long high = readInt32(buf, 7) & 0xFFFFFFFFL;
+      return low | (high << 32);
+   }
+
+   /** 回探活应答：原样带 nonce，从收到请求的那条路径发回去。 */
+   private void sendPathProbeAck(UdpPath path, long nonce) {
+      if (path == null || !this.running || this.closed.get()) {
+         return;
+      }
+      byte[] data = new byte[11];
+      System.arraycopy(MAGIC, 0, data, 0, 2);
+      data[2] = TYPE_PATH_PROBE_ACK;
+      writeInt32(data, 3, (int) (nonce & 0xFFFFFFFFL));
+      writeInt32(data, 7, (int) ((nonce >>> 32) & 0xFFFFFFFFL));
+      try {
+         byte[] framed = this.finalizeFrame(data);
+         java.net.InetSocketAddress addr = path.remoteAddress;
+         if (addr == null) {
+            return;
+         }
+         path.socket.send(new DatagramPacket(framed, framed.length, addr));
+      } catch (Exception e) {
+         LOGGER.debug("[ReliableUdp] path probe ack failed: {}", e.getMessage());
+      }
+   }
+
+   public void restartSecondaryProbe() {
+      UdpPath sec = this.secondaryPath;
+      if (sec == null) {
+         return;
+      }
+      sec.lastProbeRxMs = 0L;
+      sec.lastProbeAckMs = 0L;
+      sec.probeNonce = 0L;
+      sec.probeNoncePrev = 0L;
+      sendPathProbe(sec, TYPE_PATH_PROBE);
+      LOGGER.info("[ReliableUdp] secondary probe restarted for {}", sec.remoteAddress);
+   }
+
+   /**
+    * 向指定路径发探活帧（11B：魔数 + 类型 + nonce 低/高 32 位，大端，可选认证尾）。
+    * 次路径探活是"打穿后能否 promote"的唯一证据来源：只靠主路径收包无法判断
+    * 新路径是否真的双向可用。
+    */
+   private void sendPathProbe(UdpPath path, byte type) {
+      if (path == null || !this.running || this.closed.get()) {
+         return;
+      }
+      long nonce = PROBE_NONCE.incrementAndGet();
+      path.rememberProbeNonce(nonce);
+      path.lastProbeSentMs = System.currentTimeMillis();
+      byte[] data = new byte[11];
+      System.arraycopy(MAGIC, 0, data, 0, 2);
+      data[2] = type;
+      writeInt32(data, 3, (int) (nonce & 0xFFFFFFFFL));
+      writeInt32(data, 7, (int) ((nonce >>> 32) & 0xFFFFFFFFL));
+      try {
+         byte[] framed = this.finalizeFrame(data);
+         java.net.InetSocketAddress addr = path.remoteAddress;
+         if (addr == null) {
+            return;
+         }
+         path.socket.send(new DatagramPacket(framed, framed.length, addr));
+      } catch (Exception e) {
+         LOGGER.debug("[ReliableUdp] path probe send failed: {}", e.getMessage());
+      }
+   }
+
    /**
     * 提升 secondary 为 primary（切发送路径），旧路径降级为宽限备胎（10s 双发后可 drop）。
     * 只影响本端发送方向——对端继续双收直到它自己也完成切换。
@@ -1473,6 +1692,7 @@ public class ReliableUdpTransport implements AutoCloseable {
 
    /** 宽限期结束收尾：关闭并移除非主路径的 socket（其接收线程随 socket 关闭退出）。 */
    public synchronized void dropInactivePath() {
+      stopSecondaryProbe();
       UdpPath sec = this.secondaryPath;
       if (sec == null) {
          return;
@@ -1491,6 +1711,7 @@ public class ReliableUdpTransport implements AutoCloseable {
 
    @Override
    public void close() {
+      stopSecondaryProbe();
       if (this.closed.compareAndSet(false, true)) {
          this.running = false;
          this.connected.set(false);
@@ -1600,6 +1821,13 @@ public class ReliableUdpTransport implements AutoCloseable {
          this.eof = true;
       }
 
+      /** 复用模式下消费一次 EOF 即复位，等下一段会话。 */
+      void consumeEofIfReusable() {
+         if (ReliableUdpTransport.this.reusableMainStream) {
+            this.eof = false;
+         }
+      }
+
       @Override
       public int read() throws IOException {
          byte[] b = new byte[1];
@@ -1623,6 +1851,7 @@ public class ReliableUdpTransport implements AutoCloseable {
                   }
                } else {
                   if ((!ReliableUdpTransport.this.running && this.chunks.isEmpty()) || this.eof) {
+                     this.consumeEofIfReusable();
                      return -1;
                   }
 

@@ -199,6 +199,19 @@ public final class UdpPunchEngine {
       }
 
    }
+   /**
+    * 中继建桥: 不杀前台打洞, 只把"是否还算连接中"的闸门换掉。
+    * 前台 puncher 组与周期导演继续跑(0~3min 强打), 由 GoldenPunch 管节奏与 6min 收口
+    * （GoldenPunchPlan.STOP_AT_MS=360s；此处旧注释误写 10min，10min 是已退役 legacy 路径的窗口）。
+    */
+   static void keepPunchingAfterRelayBridge(ConnectionManager cm) {
+      if (cm.connectionTimeoutFuture != null) {
+         cm.connectionTimeoutFuture.cancel(false);
+         cm.connectionTimeoutFuture = null;
+      }
+      // 保留打洞器与周期: 分组/升级能力不能丢
+   }
+
    static void stopAllPunchingForRelay(ConnectionManager cm) {
 
       cm.punchGeneration.incrementAndGet();
@@ -309,6 +322,13 @@ public final class UdpPunchEngine {
          VoxLinkMod.LOGGER.info("[RoomManager] Reuse existing host punch socket (localPort={})", hostPuncher.getSocket().getLocalPort());
 
       } else {
+
+         // 优先复用开房时预收集并保活的 socket: 映射已采好, 省掉 3s 的 8 STUN
+         hostPuncher = cm.takePrecollectedSocket();
+
+      }
+
+      if (hostPuncher == null) {
 
          hostPuncher = new UdpHolePuncher();
 
@@ -876,7 +896,7 @@ public final class UdpPunchEngine {
 
             VoxLinkMod.LOGGER.info("[DualP2P] VoxLink disabled or Terracotta won, ignore holepunch_offer");
 
-         } else if (cm.connectionWon.get() && P2PBridge.isRunning()) {
+         } else if (cm.isPunchStopped() && P2PBridge.isRunning()) {
 
             VoxLinkMod.LOGGER.info("[RoomManager] Already connected, ignore holepunch_offer");
 
@@ -1267,7 +1287,15 @@ public final class UdpPunchEngine {
 
 
 
-            state.roomInfo.setMyMappedIp(clientPublicIp);
+            for (StunProbe.StunServerResult r : cm.stunProbeResult.serverResults) {
+
+               if (r.reachable && r.mappedIp != null) {
+
+                  state.roomInfo.setMyMappedIp(r.mappedIp);
+
+               }
+
+            }
 
             state.roomInfo.setMyMappedPort(clientMappedPort);
 
@@ -1355,6 +1383,7 @@ public final class UdpPunchEngine {
 
    }
    static void handleHolepunchMapped(ConnectionManager cm, String from, JsonObject data) {
+      cm.peerConfirmedPunching = true;
       // 封顶生效期: 不再重启打洞波次, 让位中继/TURN
       if (cm.sessionPredictionOffCount.get() >= ConnectionManager.PREDICTION_OFF_CAP && !cm.sessionPunchRecvEver.get()
          && !cm.connectionWon.get()) {
@@ -1424,6 +1453,23 @@ public final class UdpPunchEngine {
 
                hostMappedPorts.add(hostMappedPort);
 
+            }
+
+            List<Integer> batchPorts = new ArrayList<>(hostMappedPorts);
+            boolean trickleSession = data.has(HostTricklePlan.FIELD_MORE)
+               && !data.get(HostTricklePlan.FIELD_MORE).isJsonNull()
+               && data.get(HostTricklePlan.FIELD_MORE).isJsonPrimitive();
+            // more=true 才是增量批
+            boolean incrementalBatch = false;
+            if (trickleSession) {
+               try {
+                  incrementalBatch = data.get(HostTricklePlan.FIELD_MORE).getAsBoolean();
+               } catch (Exception e) {
+                  incrementalBatch = false;
+               }
+            }
+            if (trickleSession && cm.lastHostMappedPorts != null) {
+               hostMappedPorts = HostTricklePlan.merge(cm.lastHostMappedPorts, hostMappedPorts);
             }
 
 
@@ -1598,7 +1644,18 @@ public final class UdpPunchEngine {
 
                joinerPuncher.updateTarget(hostMappedIp, updatePort);
 
-               if (!samePorts && hostMappedPorts.size() > 1) {
+               for (java.util.Map.Entry<String, UdpHolePuncher> e : cm.activeHolePunchers.entrySet()) {
+                  String k = e.getKey();
+                  if (k == null || !k.startsWith("joiner_extra_") || e.getValue() == null) {
+                     continue;
+                  }
+                  int idx = parseIntSafe(k.substring("joiner_extra_".length()));
+                  if (idx > 0 && idx < hostMappedPorts.size()) {
+                     e.getValue().updateTarget(hostMappedIp, hostMappedPorts.get(idx));
+                  }
+               }
+
+               if (!samePorts && hostMappedPorts.size() > 1 && !trickleSession) {
 
                   List<String> staleExtra = new ArrayList<>();
 
@@ -1649,16 +1706,18 @@ public final class UdpPunchEngine {
 
 
                // 同CGNAT回环命中率低, 加密生日端口覆盖
-               int maxExtraCap = state.roomInfo.isSameCgnat() ? 12 : 6;
+               int maxExtraCap = HostTricklePlan.extraCap(hostMappedPorts.size(), state.roomInfo.isSameCgnat(), trickleSession);
                int maxExtra = Math.min(hostMappedPorts.size(), maxExtraCap);
 
+               List<Integer> punchTargets = HostTricklePlan.punchOrder(hostMappedPorts, batchPorts);
 
 
-               for (int i = 1; i < maxExtra; i++) {
+
+               for (int i = 1; i < maxExtra && i < punchTargets.size(); i++) {
 
                   int fIdx = i;
 
-                  int extraPort = hostMappedPorts.get(i);
+                  int extraPort = punchTargets.get(i);
 
                   String key = "joiner_extra_" + fIdx;
 
@@ -1839,6 +1898,106 @@ public final class UdpPunchEngine {
       }
 
    }
+   static List<Integer> allPorts(List<StunProbe.PublicMappedAddress> addrs) {
+      List<Integer> out = new ArrayList<>();
+      if (addrs != null) {
+         for (StunProbe.PublicMappedAddress a : addrs) {
+            if (a != null) {
+               out.add(a.port());
+            }
+         }
+      }
+      return out;
+   }
+
+   static int parseIntSafe(String s) {
+      try {
+         return Integer.parseInt(s);
+      } catch (Exception e) {
+         return -1;
+      }
+   }
+
+   /** 每 socket 选一个映射: IPv4 优先, 双栈时与已选 ip 保持同族。 */
+   static StunProbe.PublicMappedAddress pickFamilyConsistent(StunProbe.PublicMappedAddress[] addrs, String preferredIp) {
+      if (addrs == null) {
+         return null;
+      }
+      StunProbe.PublicMappedAddress a = addrs[0];
+      StunProbe.PublicMappedAddress b = addrs.length > 1 ? addrs[1] : null;
+      if (a == null) {
+         return b;
+      }
+      if (b == null) {
+         return a;
+      }
+      // 同族: ip 与端口必须匹配
+      if (preferredIp != null) {
+         boolean preferV6 = preferredIp.indexOf(58) >= 0;
+         boolean aV6 = a.ip().indexOf(58) >= 0;
+         boolean bV6 = b.ip().indexOf(58) >= 0;
+         if (aV6 == preferV6) {
+            return a;
+         }
+         if (bV6 == preferV6) {
+            return b;
+         }
+         return a;
+      }
+      boolean aV6 = a.ip().indexOf(58) >= 0;
+      boolean bV6 = b.ip().indexOf(58) >= 0;
+      if (aV6 != bV6) {
+         return aV6 ? b : a;
+      }
+      return a;
+   }
+
+   /** 首批下发: 就绪即发, 最迟 800ms。 */
+   static void flushTrickleBase(ConnectionManager cm, RoomManager.RoomState state, String from,
+                                List<CompletableFuture<StunProbe.PublicMappedAddress[]>> futures,
+                                long startMs, List<Integer> sentPorts, AtomicBoolean baseSent) {
+      if (baseSent.get() || futures == null) {
+         return;
+      }
+      int ready = 0;
+      String ip = null;
+      List<Integer> ports = new ArrayList<>();
+      for (CompletableFuture<StunProbe.PublicMappedAddress[]> f : futures) {
+         if (f == null || !f.isDone() || f.isCompletedExceptionally()) {
+            continue;
+         }
+         StunProbe.PublicMappedAddress[] r = f.getNow(null);
+         StunProbe.PublicMappedAddress a = pickFamilyConsistent(r, ip);
+         if (a == null) {
+            continue;
+         }
+         ready++;
+         ports.add(a.port());
+         if (ip == null) {
+            ip = a.ip();
+         }
+      }
+      long now = System.currentTimeMillis();
+      if (!HostTricklePlan.baseReady(ready, startMs, now) || !baseSent.compareAndSet(false, true)) {
+         return;
+      }
+      JsonObject d = new JsonObject();
+      d.addProperty("hostMappedIp", ip);
+      d.addProperty("hostMappedPort", ports.get(0));
+      JsonArray arr = new JsonArray();
+      for (Integer p : ports) {
+         arr.add(p);
+      }
+      d.add("hostMappedPorts", arr);
+      d.addProperty(HostTricklePlan.FIELD_MORE, true);
+      synchronized (sentPorts) {
+         sentPorts.addAll(ports);
+      }
+      cm.signalingClient
+         .sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), true, "holepunch_mapped", d, from)
+         .exceptionally(e -> null);
+      VoxLinkMod.LOGGER.info("[HostPunchInfo] trickle base batch: {} ports in {}ms", ports.size(), now - startMs);
+   }
    static void handlePunchInfo(ConnectionManager cm, String from, JsonObject data) {
 
       RoomManager.RoomState state = cm.roomManager.currentRoom.get();
@@ -1859,6 +2018,7 @@ public final class UdpPunchEngine {
 
    }
    static void handleHostPunchInfo(ConnectionManager cm, RoomManager.RoomState state, String from, JsonObject data) {
+      cm.peerConfirmedPunching = true;
       String joinerMappedIp = data.has("joinerMappedIp") ? data.get("joinerMappedIp").getAsString() : null;
 
       int joinerMappedPort = data.has("joinerMappedPort") ? data.get("joinerMappedPort").getAsInt() : 0;
@@ -1983,7 +2143,7 @@ public final class UdpPunchEngine {
 
          VoxLinkMod.LOGGER.warn("[RoomManager] Invalid punch_info from {}: no mapped address", from);
 
-      } else if (cm.connectionWon.get()) {
+      } else if (cm.isPunchStopped()) {
 
          VoxLinkMod.LOGGER.debug("[HostPunchInfo] already connected, ignoring punch_info");
 
@@ -2238,6 +2398,16 @@ public final class UdpPunchEngine {
 
          int fJoinerMappedPort = joinerMappedPort;
 
+         final boolean fTrickle = HostTricklePlan.supports(
+            fData != null && fData.has(HostTricklePlan.FIELD_CAPS)
+               && !fData.get(HostTricklePlan.FIELD_CAPS).isJsonNull()
+               && fData.get(HostTricklePlan.FIELD_CAPS).isJsonPrimitive()
+               ? fData.get(HostTricklePlan.FIELD_CAPS).getAsString()
+               : null
+         );
+
+         final long fTrickleT0 = System.currentTimeMillis();
+
          CompletableFuture.runAsync(
 
             () -> {
@@ -2264,11 +2434,28 @@ public final class UdpPunchEngine {
 
                }
 
+               final long trickleStartMs = fTrickleT0;
+
+               final AtomicBoolean trickleBaseSent = new AtomicBoolean(false);
+
+               final AtomicBoolean trickleFinalSent = new AtomicBoolean(false);
+
+               final List<Integer> trickleSentPorts = new ArrayList<>();
 
 
-               List<CompletableFuture<StunProbe.PublicMappedAddress[]>> stunFutures = new ArrayList<>();
+
+               List<CompletableFuture<StunProbe.PublicMappedAddress[]>> stunFutures = new java.util.concurrent.CopyOnWriteArrayList<>();
 
                int createdCount = 0;
+
+               if (fTrickle) {
+                  for (long d = HostTricklePlan.BASE_POLL_STEP_MS; d <= HostTricklePlan.BASE_BATCH_MS; d += HostTricklePlan.BASE_POLL_STEP_MS) {
+                     cm.scheduler.schedule(
+                        () -> flushTrickleBase(cm, fState, fFrom, stunFutures, trickleStartMs, trickleSentPorts, trickleBaseSent),
+                        d, TimeUnit.MILLISECONDS
+                     );
+                  }
+               }
 
 
 
@@ -2318,6 +2505,17 @@ public final class UdpPunchEngine {
                   cm.activeHolePunchers.put("hp_" + fFrom + "_" + i, p);
 
                   createdCount++;
+
+                  // 只发一包开映射, 状态机归建组
+                  if (fTrickle && i == 0 && fJoinerMappedIp != null && fJoinerMappedPort > 0 && !cm.connectionWon.get()) {
+                     try {
+                        if (p.sendSinglePunch(fJoinerMappedIp, fJoinerMappedPort)) {
+                           VoxLinkMod.LOGGER.info("[HostPunchInfo] trickle: first socket punching immediately {}:{}", fJoinerMappedIp, fJoinerMappedPort);
+                        }
+                     } catch (Exception e) {
+                        VoxLinkMod.LOGGER.debug("[HostPunchInfo] trickle early punch failed: {}", e.getMessage());
+                     }
+                  }
 
                   UdpHolePuncher fp = p;
 
@@ -2459,11 +2657,7 @@ public final class UdpPunchEngine {
 
                         // 双栈时优先通告 IPv4 映射(常规访客为IPv4), 避免把IPv6映射通告给IPv4访客导致打不中
 
-                        StunProbe.PublicMappedAddress chosen = addrs[0] != null && addrs[0].ip().indexOf(58) < 0
-
-                           ? addrs[0]
-
-                           : (addrs[1] != null && addrs[1].ip().indexOf(58) < 0 ? addrs[1] : (addrs[0] != null ? addrs[0] : addrs[1]));
+                        StunProbe.PublicMappedAddress chosen = pickFamilyConsistent(addrs, mappedIp);
 
                         if (chosen != null) {
 
@@ -2505,7 +2699,15 @@ public final class UdpPunchEngine {
 
                   VoxLinkMod.LOGGER.error("[HostPunchInfo] All STUN queries failed");
 
-               } else if (cm.connectionWon.get()) {
+                  if (fTrickle && !trickleFinalSent.getAndSet(true)) {
+                     JsonObject fin = new JsonObject();
+                     fin.addProperty(HostTricklePlan.FIELD_MORE, false);
+                     cm.signalingClient
+                        .sendSignal(fState.roomInfo.getCode(), fState.roomInfo.getToken(), true, "holepunch_mapped", fin, fFrom)
+                        .exceptionally(e -> null);
+                  }
+
+               } else if (cm.isPunchStopped()) {
 
                   VoxLinkMod.LOGGER.info("[HostPunchInfo] Connection established, discard late 84-socket punch task");
 
@@ -2676,12 +2878,19 @@ public final class UdpPunchEngine {
 
                   JsonArray portsArray = new JsonArray();
 
+                  if (fTrickle && trickleBaseSent.get()) {
+                     for (Integer dp : HostTricklePlan.delta(allPorts(mappedAddrs), new java.util.HashSet<>(trickleSentPorts))) {
+                        portsArray.add(dp);
+                     }
+                  } else {
+                     for (StunProbe.PublicMappedAddress a : mappedAddrs) {
+                        portsArray.add(a.port());
+                     }
+                  }
 
-
-                  for (StunProbe.PublicMappedAddress a : mappedAddrs) {
-
-                     portsArray.add(a.port());
-
+                  if (fTrickle) {
+                     symData.addProperty(HostTricklePlan.FIELD_MORE, false);
+                     trickleFinalSent.set(true);
                   }
 
 
@@ -3119,11 +3328,12 @@ public final class UdpPunchEngine {
 
 
                         try {
-
-                           CompletableFuture.allOf(roundFutures.toArray(new CompletableFuture[0])).join();
-
+                           // 有界等待: 防永久占死线程池
+                           long roundBudget = Math.max(2000L, cm.punchProfile().hostRoundTimeoutMs + 4000L);
+                           CompletableFuture.allOf(roundFutures.toArray(new CompletableFuture[0]))
+                              .get(roundBudget, TimeUnit.MILLISECONDS);
                         } catch (Exception var15x) {
-
+                           VoxLinkMod.LOGGER.debug("[HostPunchInfo] punch round wait ended: {}", var15x.getClass().getSimpleName());
                         }
 
 
@@ -4201,6 +4411,20 @@ public final class UdpPunchEngine {
 
                                     DatagramSocket socket = result.getSuccessSocket();
 
+                                    // 黄金期：中继正承载时打穿直连 → 走升级链（挂次路径/观测/提升），
+                                    // 不再因为 connectionWon 已为 true 而把 socket 丢弃。
+                                    if (cm.roomManager.currentRoom.get() == state) {
+                                       InetSocketAddress upAddr = finalPuncher.getActualRemoteAddress() != null
+                                          ? finalPuncher.getActualRemoteAddress()
+                                          : new InetSocketAddress(fHostMappedIp, fHostMappedPort);
+                                       if (cm.tryGoldenUpgrade(state, socket, upAddr)) {
+                                          VoxLinkMod.LOGGER.info("[GoldenPunch] direct punched while relayed, upgrading");
+                                          finalPuncher.markSocketTransferred();
+                                          finalPuncher.stopPunch();
+                                          return;
+                                       }
+                                    }
+
                                     if (cm.roomManager.currentRoom.get() == state && cm.connectionWon.compareAndSet(false, true)) {
 
                                        VoxLinkMod.LOGGER.info("[ReversePunch] Joiner reverse punch success {}:{}", fHostMappedIp, fHostMappedPort);
@@ -4346,7 +4570,7 @@ public final class UdpPunchEngine {
 
       if (joinerMappedIp != null && joinerMappedPort != 0) {
 
-         if (cm.connectionWon.get()) {
+         if (cm.isPunchStopped()) {
 
             VoxLinkMod.LOGGER.info("[TcpSimOpen] already connected, ignoring tcp_simopen_request");
 

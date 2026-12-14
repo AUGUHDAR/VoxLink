@@ -122,14 +122,20 @@ public final class LogUploadManager
       if (!activeIsHost || UPLOADED.get()) {
          return;
       }
-      // 自身已连接且稳定时, 不应因"新加入玩家(可能失败)触发的punch"去重铸铁上传/去上传样本
-      if (connectedAtMs > 0L && System.currentTimeMillis() - connectedAtMs >= STABLE_WINDOW_MS) {
+      // 房主自身仍在稳定连接中时，新玩家进房打洞不得重置上传计时器。
+      //
+      // 旧实现只在「已稳定 120s 后」才拦截，于是房主连上但不足 2 分钟时
+      // 来个新玩家就会把计时器重置，把这段本来成功的会话当成失败样本上传。
+      // 判据改成"当下是否仍在稳定连接"：只要还连着且已过稳定窗，就与本次打洞无关。
+      long now = System.currentTimeMillis();
+      if (connectedAtMs > 0L && now - connectedAtMs >= STABLE_WINDOW_MS
+         && now - lastTransportActivityMs <= ACTIVITY_TIMEOUT_MS) {
          return;
       }
       if (uploadFuture != null) {
          uploadFuture.cancel(false);
       }
-      punchStartMs = System.currentTimeMillis();
+      punchStartMs = now;
       uploadFuture = SCHEDULER.schedule(LogUploadManager::runUpload, UPLOAD_DELAY_MS, TimeUnit.MILLISECONDS);
       // 成功连接时disarm会取消轮询; 新joiner进房重打时恢复"对手已传→1秒跟上"快路径
       if (pollFuture != null) {
@@ -156,15 +162,40 @@ public final class LogUploadManager
       }
    }
 
-   // 断链事件: 桥建进入原生连接屏后, 任何掉线无条件上传(2026-10-05 用户规则, 半开案: 判死时长不可控, 稳定窗口曾吞证据)
+   // 断链事件：按结局分级上传（2026-12-01 用户裁决）。
+   //
+   // 策略：坏的必传、好的少量采样。
+   //   - 稳定窗内断链（<120s）        → 失败样本，立即上传
+   //   - 稳定窗后因链路异常断（判死）  → 失败样本，立即上传
+   //   - 稳定窗后正常退出（玩家自己走）→ 成功样本，按 1/5 采样上传
+   //
+   // 为什么成功也传一部分：成功样本是"怎么会好用"的唯一证据，
+  // 全丢就只能看到失败，无法对比。采样率必须低，否则会淹没失败样本。
+   private static final int STABLE_SUCCESS_SAMPLE_EVERY = 5;
+   private static final java.util.concurrent.atomic.AtomicInteger STABLE_SUCCESS_COUNTER =
+      new java.util.concurrent.atomic.AtomicInteger(0);
+
    public static void onDisconnected()
    {
       if (connectedAtMs > 0L && !UPLOADED.get()) {
+         long stayed = System.currentTimeMillis() - connectedAtMs;
+         boolean unstable = stayed < STABLE_WINDOW_MS;
+         // 稳定后退房：判成功样本，只在采样命中时上传
+         if (!unstable && !failureUploadArmed) {
+            int n = STABLE_SUCCESS_COUNTER.incrementAndGet();
+            if (n % STABLE_SUCCESS_SAMPLE_EVERY != 0) {
+               connectedAtMs = 0L;
+               return;
+            }
+            VoxLinkMod.LOGGER.info("[LogUpload] stable session ended, sampling success log ({} / {})",
+               n, STABLE_SUCCESS_SAMPLE_EVERY);
+         } else {
+            VoxLinkMod.LOGGER.info("[LogUpload] link dropped inside stable window, upload now");
+         }
          if (uploadFuture != null) {
             uploadFuture.cancel(false);
          }
          uploadFuture = SCHEDULER.schedule(LogUploadManager::runUpload, 1L, TimeUnit.SECONDS);
-         VoxLinkMod.LOGGER.info("[LogUpload] link dropped inside stable window, upload now");
       }
       connectedAtMs = 0L;
    }
@@ -492,15 +523,44 @@ public final class LogUploadManager
             return new byte[0];
          }
          long offset = Math.max(0, length - MAX_LOG_BYTES);
+         byte[] data;
          try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
             raf.seek(offset);
-            byte[] data = new byte[(int) (length - offset)];
+            data = new byte[(int) (length - offset)];
             raf.readFully(data);
-            return data;
          }
+         return normalizeToUtf8(data);
       } catch (Exception e) {
          VoxLinkMod.LOGGER.warn("[LogUpload] read latest.log failed: {}", e.getMessage());
          return null;
+      }
+   }
+
+   /// 把日志字节规整成 UTF-8 再上传。
+   ///
+   /// MC 默认 log4j 用「平台默认编码」写 latest.log：Windows 中文系统就是 GBK。
+   /// 服务端按原字节存取、页面按 UTF-8 显示，于是线上中文全是 `????`——
+   /// 这直接导致日志里最有价值的中文状态行（如「已连接」「桥断开」）无法检索。
+   /// 已经是合法 UTF-8 的字节原样返回，避免二次转换破坏非中文内容。
+   private static byte[] normalizeToUtf8(byte[] raw)
+   {
+      if (raw == null || raw.length == 0) {
+         return raw;
+      }
+      // 先判是否已是合法 UTF-8（严格解码，失败即认为不是 UTF-8）
+      try {
+         StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(raw));
+         return raw;
+      } catch (java.nio.charset.CharacterCodingException notUtf8) {
+         // 不是 UTF-8：按平台默认编码（Windows=GBK）解码，再统一转 UTF-8。
+         // 截断点可能切在多字节字符中间，用 REPLACE 容错，不能因此整份丢弃。
+         String text = new String(raw, java.nio.charset.Charset.defaultCharset());
+         VoxLinkMod.LOGGER.info("[LogUpload] log is not UTF-8, transcoded from {} for upload",
+            java.nio.charset.Charset.defaultCharset().name());
+         return text.getBytes(StandardCharsets.UTF_8);
       }
    }
 

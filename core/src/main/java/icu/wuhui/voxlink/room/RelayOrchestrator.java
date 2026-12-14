@@ -22,6 +22,7 @@ import icu.wuhui.voxlink.network.PunchFailureClassifier;
 import icu.wuhui.voxlink.platform.ClientThread;
 import icu.wuhui.voxlink.network.ConnectionHelper;
 import icu.wuhui.voxlink.network.TurnRelayClient;
+import icu.wuhui.voxlink.network.PunchParams;
 import icu.wuhui.voxlink.network.UdpHolePuncher;
 import icu.wuhui.voxlink.network.P2PBridge;
 import java.net.DatagramSocket;
@@ -53,6 +54,9 @@ import java.util.concurrent.CompletableFuture;
 
 /** 中继导演: 中继请求/接受/ready/setup、自动中继编排、换道、验证看门狗、fallback。(Phase4 从 ConnectionManager 拆出) */
 public final class RelayOrchestrator {
+   /** 玩家中继单轮打洞时长（与前台一轮同量级，不再用 15s 空耗）。 */
+   static final int PLAYER_RELAY_ROUND_MS = 8000;
+
    private RelayOrchestrator() {
    }
 
@@ -184,7 +188,11 @@ public final class RelayOrchestrator {
 
                VoxLinkMod.LOGGER.info("[Relay] Manual relay triggered at round={}, next eligible round={}", currentRound, cm.nextRelayEligibleRound);
 
-               cm.stopAllPunchingForRelay();
+               // 玩家中继阶段前台打洞必须继续跑（中继是兜底不是终点）。
+               // 旧实现：非黄金期直接把所有打洞器杀光，中继还没开始试就先空窗
+               // 8~90 秒，等于放弃直连；与"中继与打洞并行"的裁决相反。
+               // 与建桥后口径一致：只取消连接超时，保留打洞器与周期。
+               UdpPunchEngine.keepPunchingAfterRelayBridge(cm);
 
                state.roomInfo.setConnectionMode(Text.translatable("voxlink.relay.trying"));
 
@@ -202,8 +210,23 @@ public final class RelayOrchestrator {
       return cm.manualRelayInProgress;
 
    }
+   /**
+    * 独占分配一个中继子通道号（1..7）。耗尽返回 -1。
+    *
+    * <p>不能用"计数器 % 7 循环"——那样第 8 个被中继房客会拿到第 1 个的通道号，
+    * 两条会话的字节串进同一子通道，双方一起损坏。房间里有多个房客走中继并不罕见
+    * （房主是对称 NAT 时人人要走中继），所以这里必须真独占：已被占用的绝不发放。
+    * 调用方拿到 -1 时应诚实拒绝这次中继，而不是覆盖别人的会话。
+    */
    static int allocateRelayMuxChan(ConnectionManager cm) {
-      return 1 + (Math.abs(cm.relayMuxChanCounter.getAndIncrement()) % 7);
+      for (int i = 0; i < 7; i++) {
+         int chan = cm.relayMuxChanNext.getAndUpdate(v -> v >= 7 ? 1 : v + 1);
+         if (cm.relayMuxChansInUse.add(chan)) {
+            return chan;
+         }
+      }
+      VoxLinkMod.LOGGER.warn("[Relay] all 7 relay mux channels in use, refuse new relayed session");
+      return -1;
    }
    static Text getRelayProgressText(ConnectionManager cm) {
 
@@ -892,11 +915,8 @@ public final class RelayOrchestrator {
 
                if (shouldShowNotice) {
 
-                  ClientThread.runOnClientThread(() -> {
-
-                     ChatSink.chat(Text.translatable("voxlink.relay.host_notice"));
-
-                  });
+                  // 过程类消息: 房主静默, 仅日志
+                  VoxLinkMod.LOGGER.info("[Relay] host relay_request notice suppressed (process message)");
 
                }
 
@@ -1195,6 +1215,22 @@ public final class RelayOrchestrator {
 
                   // ③ 桥接：host 腿 mux 子通道 ↔ sym 直连腿
                   final int muxChan = cm.allocateRelayMuxChan();
+                  if (muxChan < 0) {
+                     // 通道号耗尽：诚实拒绝这次中继，绝不覆盖别人的会话。
+                     // 本函数已建好两条腿，必须全部关掉，否则 socket/线程泄漏。
+                     VoxLinkMod.LOGGER.warn("[Relay] crossRoom relay declined: no free mux channel");
+                     try {
+                        hostLeg.close();
+                     } catch (Exception ignored) {
+                     }
+                     try {
+                        peerLeg.close();
+                     } catch (Exception ignored) {
+                     }
+                     cm.activeUdpTransports.remove("xleg", hostLeg);
+                     decline.run();
+                     return;
+                  }
                   final String relayKey = "xmuxrelay-" + muxChan + "-" + (targetClientId != null ? targetClientId : "sym");
                   final ReliableUdpTransport fHostLeg = hostLeg;
                   RelayBridge.getInstance(cm.scheduler).startRelay(
@@ -1220,7 +1256,9 @@ public final class RelayOrchestrator {
                            }
                         }
                      },
-                     RelayBridge.legOf(peerLeg)
+                     RelayBridge.legOf(peerLeg),
+                     // 会话结束即归还本进程分配的 mux 通道号
+                     () -> cm.releaseRelayMuxChan(muxChan)
                   );
 
                   // ④ 回执请求方房主（跨房 relay_accept → host-<CODE> 归一投递）
@@ -1271,11 +1309,16 @@ public final class RelayOrchestrator {
 
                int mcPort = state.roomInfo.getHostPort();
 
-               P2PBridge.startUdpHostBridgeForRelayedClient(forClientId, candidateTransport, muxChan, mcPort, () ->
+               P2PBridge.startUdpHostBridgeForRelayedClient(forClientId, from, candidateTransport, muxChan, mcPort, () -> {
 
-                  VoxLinkMod.LOGGER.info("[Relay] relayed session {} via {} chan{} closed", forClientId, from, muxChan)
+                  // 被中继会话收尾：必须回收通道号，否则 7 个槽位迟早被占满，
+                  // 后续房客就再也拿不到中继（表现为"房间越用越连不上"）。
+                  // 同时只关自己这一条子通道，绝不碰候选者自己的 chan0 会话，
+                  // 也不碰其他房客的子通道。
+                  cm.releaseRelayMuxChan(muxChan);
+                  VoxLinkMod.LOGGER.info("[Relay] relayed session {} via {} chan{} closed, channel released", forClientId, from, muxChan);
 
-               );
+               });
 
                VoxLinkMod.LOGGER.info("[Relay] relay_accept from {} for {} chan={}, subchannel bridge armed", from, forClientId, muxChan);
 
@@ -1407,9 +1450,13 @@ public final class RelayOrchestrator {
 
                   int idx = i;
 
-                  rp.punch(fRelayIp, fRelayPort)
+                  // 复用前台打洞: 与 PunchCycleDirector 同参数、同端口预测
+                  PunchParams relayParams = PunchParams.fromProfile(cm.punchProfile());
+                  relayParams.timeoutMs = Math.min(relayParams.timeoutMs, PLAYER_RELAY_ROUND_MS);
+                  rp.setPunchParams(relayParams);
+                  rp.punchWithPortPrediction(fRelayIp, fRelayPort, cm.punchProfile().joinerMultiPortRange)
 
-                     .orTimeout(15L, TimeUnit.SECONDS)
+                     .orTimeout(PLAYER_RELAY_ROUND_MS + 2000L, TimeUnit.MILLISECONDS)
 
                      .thenAccept(
 
@@ -1507,13 +1554,14 @@ public final class RelayOrchestrator {
 
                                  cm.scheduler.schedule(() -> {
 
-                                    // 网络线程不可直调 GUI：包一层主线程调度
-
-                                    ClientThread.runOnClientThread(() -> {
-
-                                       ChatSink.chat(Text.translatable("voxlink.relay.connected_via"));
-
-                                    });
+                                    // 过程类消息: 房主静默, 仅日志
+                                    if (!state.roomInfo.isHost()) {
+                                       ClientThread.runOnClientThread(() -> {
+                                          ChatSink.chat(Text.translatable("voxlink.relay.connected_via"));
+                                       });
+                                    } else {
+                                       VoxLinkMod.LOGGER.info("[Relay] connected_via chat suppressed on host");
+                                    }
 
                                  }, 2L, TimeUnit.SECONDS);
 
@@ -1653,7 +1701,7 @@ public final class RelayOrchestrator {
 
                      cm.signalingClient
 
-                        .registerRelayPeer(cm.relayPeerId(state), state.roomInfo.getCode(), natType, ip, port, relayOk,
+                        .registerRelayPeer(cm.relayPeerId(state), state.roomInfo.getCode(), state.roomInfo.getToken(), natType, ip, port, relayOk,
                            ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RELAY_MUX_V1) ? ProtocolNegotiator.CAP_RELAY_MUX_V1 : "")
 
                         .thenRun(() -> cm.scheduleRelayRegistrationRenewal(state, natType, ip, port))
@@ -1696,9 +1744,8 @@ public final class RelayOrchestrator {
 
          cm.manualRelayDeadline = 0L;
 
-         cm.stopAllPunchingAfterHostBridge();
-
-         cm.activeHolePunchers.entrySet().removeIf(e -> e.getKey().startsWith("hp_"));
+         // 黄金打洞: 中继建桥不杀前台打洞, 只移交节奏控制权
+         UdpPunchEngine.keepPunchingAfterRelayBridge(cm);
          if (cm.connectionWon.compareAndSet(false, true)) {
             state.roomInfo.setConnectionMode(Text.translatable("voxlink.relay.connected_via").withStyle(Text.Style.builder().color(Text.ChatFormat.YELLOW).build()));
 
@@ -1709,6 +1756,30 @@ public final class RelayOrchestrator {
       }
 
    }
+   /** 标准 TURN 失败后 60 秒内跳过它，让后续中继尝试直接走自研 v1；过期自动恢复。 */
+   private static final long SKIP_STD_TURN_MS = 60_000L;
+   private static final String SKIP_STD_TURN_UNTIL = "voxlink.stdTurn.skipUntil";
+
+   private static boolean isStdTurnSkipped() {
+      try {
+         long until = Long.parseLong(System.getProperty(SKIP_STD_TURN_UNTIL, "0"));
+         return System.currentTimeMillis() < until;
+      } catch (NumberFormatException e) {
+         return false;
+      }
+   }
+
+   /** triggerTurnRelay 的 Future 形态：重置在途标记后重启一次中继（回落用）。 */
+   static java.util.concurrent.CompletableFuture<Object> triggerTurnRelayFuture(ConnectionManager cm) {
+      try {
+         cm.turnInProgress = false;
+         RelayOrchestrator.triggerTurnRelay(cm);
+      } catch (Exception e) {
+         VoxLinkMod.LOGGER.warn("[Turn] 回落自研 v1 失败: {}", e.getMessage());
+      }
+      return java.util.concurrent.CompletableFuture.completedFuture(Boolean.FALSE);
+   }
+
    static void triggerTurnRelay(ConnectionManager cm) {
       cm.turnReadyApplied.set(false);
       if (cm.turnInProgress || cm.turnSession != null || cm.manualRelayInProgress) {
@@ -1741,7 +1812,8 @@ public final class RelayOrchestrator {
                throw new IllegalStateException("NO_NODES");
             }
 
-            List<TurnRelayClient.ProbeResult> probed = TurnRelayClient.probeNodes(nodes).join();
+            // 复用预热阶段的探测结果(60s 内), 避免重复 UDP RTT
+            List<TurnRelayClient.ProbeResult> probed = TurnRelayClient.probeNodesCached(nodes).join();
             if (probed.isEmpty()) {
                throw new IllegalStateException("UNREACHABLE");
             }
@@ -1762,9 +1834,25 @@ public final class RelayOrchestrator {
          .thenCompose(node -> {
             // 标准 TURN（双方 stdTurnV1 + 节点双栈 stdTurnPort>0）→ RFC 5766 流程；
             // 任一端旧版/节点未启用 → 自定义协议 v1（现有路径，零行为变化）
-            if (node.stdTurnPort > 0 && ProtocolNegotiator.hostSupportsStdTurn(state.roomInfo)) {
-               VoxLinkMod.LOGGER.info("[Turn] node {} stdTurnPort={}, host stdTurnV1: using standard TURN (RFC 5766)", node.id, node.stdTurnPort);
-               return cm.startStdTurnGuestFlow(state, sc, node).thenApply(ok -> (Object)ok);
+            // 标准 TURN 与自研 v1 互补：标准那条路失败（凭证/allocate/ChannelBind 任一环
+            // 不通）时自动回落单端口自研协议，而不是判死整次中继。这是双协议混跑的前提。
+            if (node.stdTurnPort > 0 && ProtocolNegotiator.hostSupportsStdTurn(state.roomInfo)
+                  && !RelayOrchestrator.isStdTurnSkipped()) {
+               VoxLinkMod.LOGGER.info("[Turn] node {} stdTurnPort={}, host stdTurnV1: 优先标准 TURN (RFC 5766)", node.id, node.stdTurnPort);
+               return cm.startStdTurnGuestFlow(state, sc, node)
+                  .<Object>handle((ok, err) -> {
+                     boolean stdOk = err == null && Boolean.TRUE.equals(ok);
+                     if (stdOk) {
+                        return Boolean.TRUE;
+                     }
+                     VoxLinkMod.LOGGER.warn("[Turn] 标准 TURN 未建立({}), 回落自研 TURN v1（单端口）",
+                        err != null ? err.getMessage() : "returned false");
+                     
+                     RelayOrchestrator.triggerTurnRelayFuture(cm);
+                     return Boolean.FALSE;
+                  })
+                  .whenComplete((r, e) -> System.setProperty(SKIP_STD_TURN_UNTIL, Long.toString(
+                     System.currentTimeMillis() + SKIP_STD_TURN_MS)));
             }
             icu.wuhui.voxlink.ui.UiLogBus.push(0, "voxlink.logui.turn_allocating");
             return TurnRelayClient.allocate(sc, state.roomInfo.getCode(), state.roomInfo.getClientId(), state.roomInfo.getToken(), node.id)
@@ -1864,6 +1952,11 @@ public final class RelayOrchestrator {
    }
    static void startAutoRelayDirector(ConnectionManager cm, RoomManager.RoomState state) {
       cm.stopAutoRelayDirector();
+      // 实验室：禁自动中继，让打洞有完整时间打穿（同网段 sameIp 恒真会 2.4s 抢走机会）
+      if (cm.labDisableAutoRelay) {
+         VoxLinkMod.LOGGER.info("[Lab] auto relay director disabled for this session");
+         return;
+      }
       cm.autoRelayDirectorTask = cm.scheduler.scheduleAtFixedRate(() -> {
          try {
             if (cm.connectionWon.get() || cm.roomManager.currentRoom.get() != state) {
@@ -1877,7 +1970,14 @@ public final class RelayOrchestrator {
             }
 
             long punchMs = cm.punchUiStartMs > 0L ? System.currentTimeMillis() - cm.punchUiStartMs : 0L;
-            if (punchMs < 10_000L) {
+            maybeRunSelfLoopback(cm, state);
+            // 智能触发 v2: 与旧三档并存, 更早且更准
+            String v2 = RelayTriggerV2.decide(v2Evidence(cm, state, punchMs));
+            if (v2 != null) {
+               VoxLinkMod.LOGGER.info("[AutoRelay] v2 trigger: reason={}, punchMs={}", v2, punchMs);
+            }
+            String early = v2 != null ? v2 : RelayEarlyTier.decide(earlyEvidence(cm, state, punchMs));
+            if (punchMs < 10_000L && early == null) {
                return;
             }
 
@@ -1887,7 +1987,7 @@ public final class RelayOrchestrator {
             boolean tierA = !recvEver && cm.isDeadNatCombo(state) && punchMs >= 15_000L;
             boolean tierB = (cm.sessionPredictionOffCount.get() >= 10 || cm.isSamePublicIpAsHost(state)) && punchMs >= 30_000L;
             boolean tierC = punchMs >= 45_000L;
-            if (!(tierA || tierB || tierC)) {
+            if (!(tierA || tierB || tierC) && early == null) {
                return;
             }
 
@@ -1908,14 +2008,83 @@ public final class RelayOrchestrator {
             }
 
             VoxLinkMod.LOGGER.info(
-               "[AutoRelay] evidence tier hit (punchMs={}, predOff={}, deadCombo={}, sameIp={}, recvEver={}), auto relay",
-               punchMs, cm.sessionPredictionOffCount.get(), cm.isDeadNatCombo(state), cm.isSamePublicIpAsHost(state), recvEver
+               "[AutoRelay] evidence tier hit (punchMs={}, predOff={}, deadCombo={}, sameIp={}, recvEver={}, early={}), auto relay",
+               punchMs, cm.sessionPredictionOffCount.get(), cm.isDeadNatCombo(state), cm.isSamePublicIpAsHost(state), recvEver,
+               early != null ? early : "none"
             );
             cm.fireAutoRelay(state);
          } catch (Exception e) {
             VoxLinkMod.LOGGER.debug("[AutoRelay] director tick error: {}", e.getMessage());
          }
       }, 1L, 1L, TimeUnit.SECONDS);
+   }
+   /** v2 证据: 全部取会话内单调时钟, 回环探测有歧义一律当"打得通"。 */
+   /**
+    * 同公网 IP 时跑一次回环自探测: 从打洞 socket 打自己的公网映射。
+    * 收到回包=本侧可回环(按通用规则继续等); 无回包=确认打不通(立即切中继)。
+    */
+   static void maybeRunSelfLoopback(ConnectionManager cm, RoomManager.RoomState state) {
+      if (cm.selfLoopbackState != 0) {
+         return;
+      }
+      if (!cm.isSamePublicIpAsHost(state)) {
+         return;
+      }
+      String ip = state.roomInfo.getMyMappedIp();
+      int port = state.roomInfo.getMyMappedPort();
+      if (ip == null || port <= 0) {
+         return;
+      }
+      icu.wuhui.voxlink.network.UdpHolePuncher puncher = null;
+      for (icu.wuhui.voxlink.network.UdpHolePuncher p : cm.activeHolePunchers.values()) {
+         if (p != null && p.getSocket() != null && !p.getSocket().isClosed()) {
+            puncher = p;
+            break;
+         }
+      }
+      if (puncher == null) {
+         return;
+      }
+      final icu.wuhui.voxlink.network.UdpHolePuncher target = puncher;
+      final String fIp = ip;
+      final int fPort = port;
+      cm.selfLoopbackState = 1;
+      cm.scheduler.execute(() -> {
+         boolean looped = target.probeSelfLoopback(fIp, fPort, 300L);
+         // 有歧义(异常/无 socket)一律当"打得通", 不误切
+         cm.selfLoopbackState = looped ? 1 : 2;
+         VoxLinkMod.LOGGER.info("[AutoRelay] self loopback probe {}:{} -> {}", fIp, fPort, looped ? "reachable" : "unreachable");
+      });
+   }
+
+   static RelayTriggerV2.Evidence v2Evidence(ConnectionManager cm, RoomManager.RoomState state, long punchMs) {
+      boolean sameIp = cm.isSamePublicIpAsHost(state);
+      // selfLoopbackState: 0=未探测 1=能回环 2=确认打不通
+      boolean sameIpUnreachable = sameIp && cm.selfLoopbackState == 2;
+      boolean deadCombo = cm.isDeadNatCombo(state);
+      return new RelayTriggerV2.Evidence(
+         punchMs, sameIpUnreachable, deadCombo,
+         cm.peerConfirmedPunching, cm.sessionPunchRecvEver.get(),
+         cm.firstSweepDoneMs > 0L, cm.firstSweepDoneMs,
+         MonotonicClock.nowMs()
+      );
+   }
+
+   static RelayEarlyTier.Evidence earlyEvidence(ConnectionManager cm, RoomManager.RoomState state, long punchMs) {
+      int reachable = 0;
+      int attempted = 0;
+      if (cm.stunProbeResult != null) {
+         reachable = cm.stunProbeResult.reachableStunUrls.size();
+         attempted = cm.stunProbeResult.serverResults.size();
+      }
+      // offer期sameCgnat也算同IP
+      boolean sameCgnat = state != null && state.roomInfo != null && state.roomInfo.isSameCgnat();
+      return new RelayEarlyTier.Evidence(
+         // 单调时钟: 起点与 now 必须同源, 否则 NTP 跳变会让 wait 瞬间满足
+         MonotonicClock.nowMs(), punchMs, cm.hostPunchingSinceMs, cm.hostTrickleFirstMs,
+         cm.lastPunchInfoSentMs(), cm.sessionPunchSent(), reachable, attempted,
+         cm.isSamePublicIpAsHost(state) || sameCgnat, cm.isDeadNatCombo(state), cm.sessionPunchRecvEver.get()
+      );
    }
    static void stopAutoRelayDirector(ConnectionManager cm) {
       ScheduledFuture<?> f = cm.autoRelayDirectorTask;
@@ -2006,22 +2175,49 @@ public final class RelayOrchestrator {
          }
       }
    }
+   /**
+    * 中继"真连接验证"看门狗。
+    *
+    * <p>判据只有一条：<b>已见到下行字节之后</b>，下行停滞超过 RELAY_DOWNLINK_FRESH_MS 才判这道死。
+    * 此前有一道"武装后 25s 内没见到任何下行字节就判死换道"的窗口，已移除——它把
+    * "玩家还没来得及/还没连上 MC"误判成"中继链路建立但不可用"。中继桥从建好到玩家真正
+    * 连上之间隔着一段任何人都无法压缩的时间（复制地址、切窗口、粘贴、MC 加载、世界同步），
+    * 25s 完全不够，而判死的代价是拆掉一条其实完全健康的中继链路并触发换道。
+    *
+    * <p>链路本身的存活由传输层负责：RUDP 沉默判死/重传超限会关掉载具，
+    * 桥侧的accept 循环随之收尾。这里只额外负责"链路活着但数据停了"这一种情况。
+    */
    static void armRelayVerifyWatchdog(ConnectionManager cm, RoomManager.RoomState state, boolean turnPath) {
       cm.cancelRelayVerifyWatchdog();
       P2PBridge.resetJoinerDownlink();
       final long armMs = System.currentTimeMillis();
+      final java.util.concurrent.atomic.AtomicBoolean verified = new java.util.concurrent.atomic.AtomicBoolean(false);
       cm.relayVerifyWatchdogTask = cm.scheduler.scheduleAtFixedRate(() -> {
          try {
             if (ConnectionHelper.isMcTrulyConnected()) {
-               cm.cancelRelayVerifyWatchdog();
-               cm.autoRelayMode = false;
-               P2PBridge.stopJoinerJournal();
-               if (!turnPath) {
-                  // 玩家中继模式：起 10 分钟后台直连探测（本轮仅探测+日志，
-                  // 无缝升级需 host 侧载具热切配套，随跨房虚拟加入迭代落地）
-                  cm.startRelayBgProbe(state);
+               // 连接已验证。**不要就此结束看门狗**——中继者随时可能掉线，
+               // 掉线后必须有人立刻发现并救援，否则玩家会卡在断链上等传输层
+               // 慢慢判死（24~60 秒），"无感"无从谈起。
+               // 这里只做一次性的验证收尾，然后转成"存活守护"继续跑。
+               if (!verified.get()) {
+                  verified.set(true);
+                  cm.autoRelayMode = false;
+                  P2PBridge.stopJoinerJournal();
+                  if (!turnPath) {
+                     // 玩家中继模式：起后台直连探测（GoldenPunch 并行的胜出升级路径）
+                     cm.startRelayBgProbe(state);
+                  }
+                  VoxLinkMod.LOGGER.info("[AutoRelay] relay verified ({} path, {}ms), now guarding carrier liveness",
+                     turnPath ? "turn" : "player", System.currentTimeMillis() - armMs);
                }
-               VoxLinkMod.LOGGER.info("[AutoRelay] relay verified ({} path, {}ms)", turnPath ? "turn" : "player", System.currentTimeMillis() - armMs);
+
+               // 已验证连接：只盯"承载是否还活着"。死了就走救援链（先退 TURN 接住）。
+               if (!P2PBridge.isJoinerCarrierAlive()) {
+                  VoxLinkMod.LOGGER.warn("[AutoRelay] carrier died after connect ({} path), rescue now", turnPath ? "turn" : "player");
+                  cm.cancelRelayVerifyWatchdog();
+                  P2PBridge.stopJoinerJournal();
+                  cm.onRelayVerifyDead(state, turnPath);
+               }
                return;
             }
 
@@ -2030,8 +2226,25 @@ public final class RelayOrchestrator {
                return;
             }
 
+            // 管道本身已死（中继者掉线 / 传输沉默判死 / 重传超限）：
+            // 这时候不论玩家有没有连上都该立刻换道——死管道不会自己变活。
+            // 这是移除早期"25s 无下行即判死"后留下的空白：那道窗口误伤太狠（玩家
+            // 还没来得及点加入就判死健康链路），但完全删掉又会漏掉"管道确实死了"。
+            // 用传输存活状态作判据即可两者兼顾：没连上 + 管道死 = 真失败，必须换。
+            if (!P2PBridge.isJoinerCarrierAlive()) {
+               VoxLinkMod.LOGGER.warn(
+                  "[AutoRelay] relay carrier dead ({} path, connectedToMc={}), failover now",
+                  turnPath ? "turn" : "player", ConnectionHelper.isMcTrulyConnected()
+               );
+               cm.cancelRelayVerifyWatchdog();
+               cm.autoRelayMode = false;
+               P2PBridge.stopJoinerJournal();
+               cm.onRelayVerifyDead(state, turnPath);
+               return;
+            }
+
             if (P2PBridge.hasJoinerDownlink()) {
-               // 验证后转下行保鲜盯守: 停滞即换道
+               // 见过下行字节 = 这一道确实在搬数据；此后只盯"停滞"这一种失败
                if (!P2PBridge.isJoinerDownlinkFresh(ConnectionManager.RELAY_DOWNLINK_FRESH_MS)) {
                   VoxLinkMod.LOGGER.warn("[AutoRelay] relay downlink stalled {}ms after first byte, failover", ConnectionManager.RELAY_DOWNLINK_FRESH_MS);
                   cm.cancelRelayVerifyWatchdog();
@@ -2042,9 +2255,14 @@ public final class RelayOrchestrator {
                return;
             }
 
-            if (System.currentTimeMillis() - armMs >= 25_000L) {
-               cm.cancelRelayVerifyWatchdog();
-               cm.onRelayVerifyDead(state, turnPath);
+            // 尚未见到下行字节：不判死。可能是玩家还没连进来，也可能是链路单通坏了。
+            // 用长周期留痕供诊断，但不做任何破坏性动作——真坏了由传输层判死收口。
+            long waitedMs = System.currentTimeMillis() - armMs;
+            if (waitedMs >= 60_000L && waitedMs / 60_000L != (waitedMs - 1000L) / 60_000L) {
+               VoxLinkMod.LOGGER.info(
+                  "[AutoRelay] relay armed {}s, no downlink yet (waiting for MC client), bridge={} carrierAlive={}",
+                  waitedMs / 1000L, P2PBridge.isRunning(), P2PBridge.isJoinerCarrierAlive()
+               );
             }
          } catch (Exception e) {
             VoxLinkMod.LOGGER.debug("[AutoRelay] verify watchdog error: {}", e.getMessage());
@@ -2072,12 +2290,21 @@ public final class RelayOrchestrator {
             cm.teardownTurn(state, "voxlink.turn.failed");
          }
       } else {
+         // 玩家中继（中继者）死了。用户定的优先级：**先退 TURN 把玩家接住**，
+         // 保证不中断、玩家无感；接住之后由 TURN 路径的黄金打洞继续跑
+         // （0~3min 强打抢直连、3~6min 再找玩家中继做热备），任一抢到就热切换升级。
+         //
+         // 顺序不能反过来：直接去切另一个玩家中继意味着玩家要等一整轮打洞+建桥
+         // （十几秒起），中间完全是断的——"无感"就没了。TURN 是现成的、能立刻接住的。
          if (!turnUnhealthyActive(cm) && !cm.autoRelayTurnAttempted) {
             cm.fireAutoTurn(state);
-         } else {
-            cm.stopRelay();
-            cm.autoRelayFailoverOrEnd(state, "voxlink.relay.failed");
+            return;
          }
+         // TURN 不可用（本会话已试过/被标记不健康）：只能再找玩家中继或回到打洞。
+         // 用户同时要求"不能无条件无限找"——房间资源要留给所有人，因此这里
+         // 复用原有的"两道都尽"兜底（autoRelayFailoverOrEnd 内含轮次推进与终局判定）。
+         cm.stopRelay();
+         cm.autoRelayFailoverOrEnd(state, "voxlink.relay.failed");
       }
    }
    static boolean tryCarrierSwap(ConnectionManager cm, RoomManager.RoomState state, ReliableUdpTransport newTransport) {
@@ -2400,7 +2627,20 @@ public final class RelayOrchestrator {
                                     // v2：被中继会话挂到本端 joiner 传输的 mux 子通道（chan 1..7），
                                     // 与自己（chan 0）的 MC 会话字节级隔离；任一腿 EOF/死亡由 RelayBridge 双向收尾
                                     final int muxChan = cm.allocateRelayMuxChan();
-                                    // key 带 clientId: chan 1..7 循环复用, 纯 chan key 会撞残留会话
+                                    if (muxChan < 0) {
+                                       // 通道号耗尽：拒绝这次中继，绝不覆盖其他房客的会话。
+                                       // 已建的 peerTransport 必须关掉，否则 socket/线程泄漏。
+                                       VoxLinkMod.LOGGER.warn("[Relay] in-room relay declined: no free mux channel");
+                                       try {
+                                          peerTransport.close();
+                                       } catch (Exception ignored) {
+                                       }
+                                       cm.activeUdpTransports.remove(fTargetClientId != null ? fTargetClientId : "sym_relayed");
+                                       cm.signalingClient.sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), setupAsHost, "relay_declined", new JsonObject(), setupReplyTo);
+                                       return;
+                                    }
+                                    // key 带 clientId: 通道号独占分配但仍可能随会话结束而重用,
+                                    // 纯 chan key 会撞残留会话
                                     final String relayKey = "muxrelay-" + muxChan + "-" + (fTargetClientId != null ? fTargetClientId : "sym");
                                     RelayBridge.getInstance(cm.scheduler).startRelay(
                                        relayKey,
@@ -2425,7 +2665,9 @@ public final class RelayOrchestrator {
                                              }
                                           }
                                        },
-                                       RelayBridge.legOf(peerTransport)
+                                       RelayBridge.legOf(peerTransport),
+                                       // 会话结束即归还本进程分配的 mux 通道号
+                                       () -> cm.releaseRelayMuxChan(muxChan)
                                     );
 
                                     JsonObject reply = new JsonObject();
@@ -2513,37 +2755,58 @@ public final class RelayOrchestrator {
       }
 
    }
+   /**
+    * 中继参与者掉线（中继者或经中继的房客）。
+    *
+    * <p>历史形态只处理 {@code !connectionWon}（还没连上）的情况，于是在"已经通过中继
+    * 连上、中继者随后掉线"这个最需要救援的场景里，这个方法什么也不做——玩家会一直
+    * 卡在断开的连接上，直到传输层沉默判死才慢慢被发现（24~60 秒）。
+    *
+    * <p>现在分两种：
+    * <ul>
+    *   <li><b>还没连上</b>：原有逻辑，拉黑当前中继者、等 500ms 换下一个候选。</li>
+    *   <li><b>已经连上</b>：走与"中继道判死"完全相同的救援链——先退 TURN 把玩家接住
+    *       （保证无感），再由 TURN 路径的黄金打洞继续抢直连/新中继者。
+    *       这里不直接找新中继者，因为那要等一整轮打洞+建桥，中间是断的。</li>
+    * </ul>
+    */
    static void onRelayDisconnected(ConnectionManager cm, String peerA, String peerB) {
 
       VoxLinkMod.LOGGER.warn("[Relay] Relay disconnect notify: {}<->{}", peerA, peerB);
 
       RoomManager.RoomState state = cm.roomManager.currentRoom.get();
-
-      if (state != null && state != RoomManager.PENDING && !cm.connectionWon.get()) {
-
-         if (cm.currentRelayPeer.get() != null) {
-
-            cm.failedRelayPeers.put(cm.currentRelayPeer.get(), System.currentTimeMillis());
-
-         }
-
-
-
-         cm.clearRelayTracking();
-
-         cm.scheduler.schedule(() -> {
-
-            if (cm.roomManager.currentRoom.get() == state && !cm.connectionWon.get()) {
-
-               VoxLinkMod.LOGGER.info("[Relay] Auto switch to backup relay...");
-
-               cm.tryRelay(state);
-
-            }
-
-         }, 500L, TimeUnit.MILLISECONDS);
-
+      if (state == null || state == RoomManager.PENDING) {
+         return;
       }
 
+      if (!cm.connectionWon.get()) {
+         // 还没连上：拉黑当前中继者，换下一个候选
+         if (cm.currentRelayPeer.get() != null) {
+            cm.failedRelayPeers.put(cm.currentRelayPeer.get(), System.currentTimeMillis());
+         }
+         cm.clearRelayTracking();
+         cm.scheduler.schedule(() -> {
+            if (cm.roomManager.currentRoom.get() == state && !cm.connectionWon.get()) {
+               VoxLinkMod.LOGGER.info("[Relay] Auto switch to backup relay...");
+               cm.tryRelay(state);
+            }
+         }, 500L, TimeUnit.MILLISECONDS);
+         return;
+      }
+
+      // 已经连上：中继者掉线 = 当前承载不可用。
+      // 不能直接去找新中继者（玩家会空等十几秒），必须先退 TURN 接住。
+      boolean viaRelay = state.roomInfo.isUsingRelay();
+      if (!viaRelay) {
+         // 不是中继在承载（例如已升级直连）：这条通知与我们无关，不打扰
+         VoxLinkMod.LOGGER.info("[Relay] relay participant lost but session not on relay, ignore");
+         return;
+      }
+
+      VoxLinkMod.LOGGER.warn("[Relay] relay carrier lost while connected, rescue via TURN to keep player online");
+      icu.wuhui.voxlink.ui.UiLogBus.push(2, "voxlink.logui.auto_relay_dead");
+      cm.cancelRelayVerifyWatchdog();
+      P2PBridge.stopJoinerJournal();
+      cm.onRelayVerifyDead(state, false);
    }
 }

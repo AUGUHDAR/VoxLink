@@ -35,10 +35,16 @@ public final class ModSyncManifestService {
       t.setDaemon(true);
       return t;
    });
+   /** 上传专用单线程：与清单构建解耦，上传再慢也不阻塞房客请求应答。 */
+   private static final ExecutorService TURN_UPLOAD = Executors.newSingleThreadExecutor(r -> {
+      Thread t = new Thread(r, "VoxLink-ModSync-TurnUpload");
+      t.setDaemon(true);
+      return t;
+   });
    private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
    /** 依赖闭包最大深度（防脏元数据成环/超深；visited 已防环，此为双保险）。 */
    private static final int MAX_DEP_DEPTH = 8;
-   /** unknownMods 清单上限（信令单条 48KB 预算内取 192：典型文件名 ~40B）。 */
+   /** unknownMods 清单上限（信令单条消息 48KB 上限，1024 个 jar 文件名可能撑爆）。 */
    private static final int UNKNOWN_MODS_CAP = 192;
    /** scope 取值：仅必装闭包 / 房主全部 MR 可识别模组。 */
    public static final String SCOPE_REQUIRED = "required";
@@ -99,8 +105,53 @@ public final class ModSyncManifestService {
       });
    }
 
-   // ---------- 本地缓存 ----------
+   /**
+    * 房主响应房客的按需索要（信令 mods_fetch_request）。
+    *
+    * 懒上传：只有房客真的下不动（慢/超时/查不到）时才传，零浪费带宽。
+    * 上传成功后回 mods_fetch_done 让房客立即重试；失败也回执，房客据此放弃。
+    */
+   public static void onFetchRequest(JsonObject data) {
+      String sha1 = data.has("sha1") && data.get("sha1").isJsonPrimitive()
+         ? data.get("sha1").getAsString().toLowerCase(java.util.Locale.ROOT) : "";
+      if (sha1.length() != 40) {
+         return;
+      }
 
+      RoomInfo room = VoxLinkMod.getRoomManager() != null ? VoxLinkMod.getRoomManager().getCurrentRoom() : null;
+      if (room == null || room.getCode() == null || room.getCode().isEmpty()) {
+         return;
+      }
+      final RoomInfo hostRoom = room;
+      final String want = sha1;
+
+      // 独立线程：上传可能几十秒，不能饿死清单应答
+      TURN_UPLOAD.execute(() -> {
+         boolean ok = false;
+         try {
+            String base = resolveTurnBase();
+            if (base != null) {
+               ok = TurnModsClient.serveFetchRequest(base, hostRoom.getCode(), want);
+            }
+         } catch (Throwable t) {
+            ModSyncLog.warn("fetch request {} failed: {}", new Object[]{want.substring(0, 8), t.toString()});
+         }
+
+         try {
+            var sc = VoxLinkMod.getSignalingClient();
+            if (sc != null) {
+               JsonObject payload = new JsonObject();
+               payload.addProperty("sha1", want);
+               payload.addProperty("ok", ok);
+               sc.sendSignal(hostRoom.getCode(), hostRoom.getToken(), true, "mods_fetch_done", payload, "all");
+            }
+         } catch (Throwable t) {
+            ModSyncLog.warn("fetch done signal failed: {}", t.toString());
+         }
+      });
+   }
+
+   // ---------- 本地缓存 ----------
    /** 内存缓存：mods 状态哈希 → 两档清单。 */
    private static volatile String cachedStateHash = null;
    private static volatile JsonObject cachedManifests = null;
@@ -133,21 +184,27 @@ public final class ModSyncManifestService {
          ModSyncLog.warn("MR zero-hit for {} jars, skip caching (modrinth unreachable?), rebuild on next request", jarCount);
          return built;
       }
-
+      // 部分块失败产出的清单已标 incomplete：同样不落盘，避免残缺清单被 stateHash 永久复用
+      if (built.has("incomplete") && built.get("incomplete").getAsBoolean()) {
+         ModSyncLog.warn("incomplete manifest (partial Modrinth failure), skip caching, rebuild on next request");
+         return built;
+      }
+      
       cachedStateHash = stateHash;
       cachedManifests = built;
       writeDiskCache(stateHash, built);
       return built;
    }
 
-   /** mods 状态哈希：全部 jar 的 sha1 排序后再 sha1。内容变则缓存键变。 */
+   /** mods 状态哈希：全部 jar 的 sha1 排序后再 sha1。内容变则缓存键变。
+    *  走 {@link ModSyncHashCache}：size+mtime 命中时零 IO，二次建房几乎瞬时。 */
    private static String computeStateHash() throws Exception {
       List<Path> jars = ModSyncFileHasher.listModJars();
       List<String> sha1s = new ArrayList<>();
       for (Path jar : jars) {
-         try {
-            sha1s.add(ModSyncFileHasher.sha1(jar));
-         } catch (Exception ignored) {
+         String s = ModSyncHashCache.sha1(jar);
+         if (s != null && !s.isEmpty()) {
+            sha1s.add(s);
          }
       }
       java.util.Collections.sort(sha1s);
@@ -179,7 +236,7 @@ public final class ModSyncManifestService {
                ModSyncLog.warn("disk cache has empty mods (legacy zero-hit?), discard and rebuild");
                return null;
             }
-
+            
             return root;
          }
          return null;
@@ -227,29 +284,67 @@ public final class ModSyncManifestService {
       }
 
       // 1) 本地 jar 的 sha1 → MR 版本对象（识别哪些本地文件在 Modrinth 上）
+      //    哈希走 size+mtime 快照缓存，二次构建几乎零 IO。
       Map<String, String> sha1ToJarName = new LinkedHashMap<>();
+      Map<String, Path> sha1ToJarPath = new LinkedHashMap<>();
       List<String> sha1List = new ArrayList<>();
       for (Path jar : jars) {
-         try {
-            String sha1 = ModSyncFileHasher.sha1(jar);
+         String sha1 = ModSyncHashCache.sha1(jar);
+         if (sha1 != null && !sha1.isEmpty()) {
             sha1ToJarName.put(sha1, jar.getFileName().toString());
+            sha1ToJarPath.put(sha1, jar);
             sha1List.add(sha1);
-         } catch (Exception e) {
-            ModSyncLog.warn("hash failed {}: {}", jar.getFileName(), e.getMessage());
+         } else {
+            ModSyncLog.warn("hash failed {}", jar.getFileName());
          }
       }
       if (sha1List.isEmpty()) {
          return out;
       }
 
-      Map<String, JsonObject> versionsBySha1 = ModrinthClient.versionsFromSha1(sha1List);
+      Map<String, JsonObject> versionsBySha1;
+      boolean lookupComplete;
+      {
+         ModrinthClient.VersionLookup lookup = ModrinthClient.versionsFromSha1Detailed(sha1List);
+         versionsBySha1 = lookup.versions;
+         lookupComplete = lookup.complete();
+         if (!lookupComplete) {
+            // 部分块失败：这些 jar 会误落 unknownMods，清单不可缓存（否则整局复用残缺清单）
+            ModSyncLog.warn("version lookup incomplete ({} failed chunks), manifest will not be cached", lookup.failedChunks);
+         }
+      }
 
-      // 2) 未知模组：MR 上查不到的一律进仅提示名单（我们没有任何渠道让房客下到它们）
+      // 2) 未知模组：MR 上查不到的一律进名单。带 sha1/size，房客才能拼出节点直传地址
+      //    GET /mods/{sha1}（旧版只传文件名，直传链路一直是断的）。
+      //    同时读 jar 内元数据带上 modId/name：房客检索时先用真名搜，比按文件名瞎猜快得多
+      //    （PCL/HMCL 同款做法）。
       JsonArray unknownMods = new JsonArray();
       for (Map.Entry<String, String> e : sha1ToJarName.entrySet()) {
-         if (!versionsBySha1.containsKey(e.getKey())) {
-            unknownMods.add(e.getValue());
+         if (versionsBySha1.containsKey(e.getKey())) {
+            continue;
          }
+
+         JsonObject u = new JsonObject();
+         u.addProperty("fileName", e.getValue());
+         u.addProperty("sha1", e.getKey());
+         long size = 0L;
+         Path jar = sha1ToJarPath.get(e.getKey());
+         if (jar != null) {
+            try {
+               size = Files.size(jar);
+            } catch (Exception ignored) {
+            }
+         }
+
+         u.addProperty("size", size);
+         ModJarMeta.Meta meta = jar != null ? ModJarMeta.read(jar) : new ModJarMeta.Meta();
+         String title = !meta.name.isEmpty() ? meta.name : ModSyncEntry.guessTitleFromFileName(e.getValue());
+         u.addProperty("title", title);
+         if (!meta.modId.isEmpty()) {
+            u.addProperty("modId", meta.modId);
+         }
+
+         unknownMods.add(u);
       }
 
       // project_id → 版本对象（同项目多文件取首个）
@@ -358,7 +453,95 @@ public final class ModSyncManifestService {
          "manifests ready: {} jars, required={} all={} unknown={} state={} {}ms",
          new Object[]{jars.size(), requiredCount, allCount, unknownMods.size(), stateHash.substring(0, 8), System.currentTimeMillis() - start}
       );
+
+      // 4) 小众模组上 TURN：只上传 MR/CF 都查不到、且 ≤5MB 的 jar。
+      //    能找到的一律走镜像/官方 CDN，绝不占用节点带宽（用户明确要求）。
+      //    必须异步：EXECUTOR 是单线程，上传 20 个 5MB 最坏要十几分钟，
+      //    同步跑会把房客的 mods_request 全部饿死。
+      final Map<String, Path> uploadMap = sha1ToJarPath;
+      final Map<String, JsonObject> uploadVersions = versionsBySha1;
+      TURN_UPLOAD.execute(() -> uploadUnknownToTurn(uploadMap, uploadVersions));
+      // 不完整标记：ensureCache 据此拒绝落盘，下次请求现场重建
+      if (!lookupComplete) {
+         out.addProperty("incomplete", true);
+      }
       return out;
+   }
+
+   /**
+    * 把 MR 查不到的本地 jar 上传到 TURN 节点，供房客直接取。
+    * 失败全程静默（节点没开模组服务/网络不通都不影响建房）。
+    * 节点地址取自 /relay/list，与打洞共用同一批节点；信令零参与。
+    */
+   private static void uploadUnknownToTurn(Map<String, Path> sha1ToJarPath, Map<String, JsonObject> versionsBySha1) {
+      try {
+         List<Path> unknownJars = new ArrayList<>();
+         Map<Path, String> sha1ByJar = new java.util.HashMap<>();
+         for (Map.Entry<String, Path> e : sha1ToJarPath.entrySet()) {
+            if (versionsBySha1.containsKey(e.getKey())) {
+               continue;
+            }
+
+            Path jar = e.getValue();
+            try {
+               long size = Files.size(jar);
+               if (!TurnModsClient.worthUploading(size)) {
+                  continue;
+               }
+            } catch (Exception ignored) {
+               continue;
+            }
+
+            unknownJars.add(jar);
+            sha1ByJar.put(jar, e.getKey());
+         }
+
+         if (unknownJars.isEmpty()) {
+            return;
+         }
+
+         RoomInfo room = VoxLinkMod.getRoomManager() != null ? VoxLinkMod.getRoomManager().getCurrentRoom() : null;
+         String code = room != null && room.getCode() != null ? room.getCode() : "";
+         if (code.isEmpty()) {
+            return;
+         }
+
+         String base = resolveTurnBase();
+         if (base == null) {
+            ModSyncLog.info("turn mods unavailable, skip {} unknown jars", unknownJars.size());
+            return;
+         }
+
+         int ok = TurnModsClient.uploadUnknownMods(base, code, unknownJars, sha1ByJar);
+         if (ok > 0) {
+            ModSyncLog.info("turn mods ready: {}/{} unknown jars on node", ok, unknownJars.size());
+         }
+      } catch (Throwable t) {
+         ModSyncLog.warn("turn mods upload skipped: {}", t.toString());
+      }
+   }
+
+   /** 从 /relay/list 取一个可用节点基地址（带 2 分钟死节点缓存）。 */
+   private static String resolveTurnBase() {
+      try {
+         var sc = VoxLinkMod.getSignalingClient();
+         if (sc == null) {
+            return null;
+         }
+
+         var resp = sc.getRelayList().get(6L, TimeUnit.SECONDS);
+         if (resp == null || !resp.success || resp.data == null) {
+            return null;
+         }
+
+         if (!resp.data.has("nodes") || !resp.data.get("nodes").isJsonArray()) {
+            return null;
+         }
+
+         return TurnModsClient.pickBaseUrl(resp.data.getAsJsonArray("nodes"));
+      } catch (Throwable t) {
+         return null;
+      }
    }
 
    private static void collectRequiredDepIds(JsonObject version, Set<String> out) {

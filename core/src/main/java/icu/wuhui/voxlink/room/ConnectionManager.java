@@ -150,8 +150,8 @@ public class ConnectionManager {
    final SignalingClient signalingClient ;
 
    final ScheduledExecutorService scheduler ;
-   static final int JOIN_TRANSIENT_MAX_ATTEMPTS = 3;
-   static final long[] JOIN_RETRY_BACKOFF_MS = new long[]{1500L, 3000L};
+   static final int JOIN_TRANSIENT_MAX_ATTEMPTS = 4;
+   static final long[] JOIN_RETRY_BACKOFF_MS = new long[]{1500L, 3000L, 6000L};
    final java.util.concurrent.atomic.AtomicInteger joinAttemptGeneration = new java.util.concurrent.atomic.AtomicInteger();
    final AtomicInteger punchGeneration = new AtomicInteger();
    final AtomicInteger relayGlobalEpoch = new AtomicInteger();
@@ -217,12 +217,71 @@ public class ConnectionManager {
    /** 后台 P2P 升级监视器（10 分钟窗口，2026-10-05 用户规则）任务句柄与截止时刻。 */
    volatile ScheduledFuture<?> turnBgMonitorTask = null;
    volatile long turnBgDeadlineMs = 0L;
+   /** 黄金打洞: 中继后继续用前台打洞系统; 10 分钟窗口。 */
+   volatile java.util.concurrent.ScheduledFuture<?> goldenPunchTask = null;
+   volatile boolean goldenPunchActive = false;
+
+   /** 实验室强制中继模式（仅测试钩子置位）。 */
+   volatile boolean labForceRelay = false;
+
+   /**
+    * 实验室开关：禁自动中继（早触发 + 三档 + v2）。
+    * 同网段/同公网 IP 环境下 sameIp 恒真，早触发 2.4 秒就抢走打洞机会，
+    * 无法验证"打穿后升级"。生产构建不调用。
+    */
+   volatile boolean labDisableAutoRelay = false;
+
+   public void labDisableAutoRelayMode() {
+      this.labDisableAutoRelay = true;
+   }
+
+   /** 房主开房即预收集映射端口并保活。 */
+   volatile java.util.concurrent.ScheduledFuture<?> precollectTask = null;
+
+   volatile RoomManager.RoomState precollectState = null;
+
+   /** 房客侧预布防: 点击加入即建反打 socket 并采映射。 */
+   volatile UdpHolePuncher joinerPrearmedPuncher = null;
+
+   volatile icu.wuhui.voxlink.network.StunProbe.PublicMappedAddress[] joinerPrearmedQuad = null;
+
+   volatile long joinerPrearmedAtMs = 0L;
+
+   final java.util.concurrent.ConcurrentHashMap<String, UdpHolePuncher> precollectPunchers = new java.util.concurrent.ConcurrentHashMap<>();
+
+   final java.util.concurrent.ConcurrentHashMap<String, Integer> precollectedMappedPorts = new java.util.concurrent.ConcurrentHashMap<>();
+   /** legacy 2s 早打任务: 必须可取消。 */
+   volatile java.util.concurrent.ScheduledFuture<?> turnEarlyPunchTask = null;
+   volatile boolean goldenPunchWeakProfileApplied = false;
+   volatile long goldenPunchStartMs = 0L;
+
+   /** 黄金期进度日志的分桶号（每 30s 一行，避免刷屏）。 */
+   volatile long goldenPunchLastLogBucket = -1L;
+   volatile long goldenPunchLastAttemptMs = 0L;
+   volatile long goldenPunchLastRelayProbeMs = 0L;
+   final Object goldenPunchRelayProbeLock = new Object();
+   final java.util.concurrent.ConcurrentHashMap<String, UdpHolePuncher> goldenPunchers = new java.util.concurrent.ConcurrentHashMap<>();
+   final java.util.Set<String> goldenGuestTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
    /** 切换观测任务句柄（次路径稳定性计数）。 */
    volatile ScheduledFuture<?> turnSwitchWatchTask = null;
    final AtomicInteger turnSwitchStreak = new AtomicInteger(0);
+   final AtomicInteger turnSwitchDataStreak = new AtomicInteger(0);
+   final AtomicInteger turnSwitchRollbacks = new AtomicInteger(0);
+   // P2P 转正后热备观察
+   volatile ScheduledFuture<?> turnStandbyWatchTask;
    final AtomicBoolean turnBgPunchWon = new AtomicBoolean(false);
    /** 10 分钟窗口耗尽：本连接周期不再后台尝试 P2P，退出重进才重置。 */
    volatile boolean turnP2pGivenUp = false;
+
+   /** 智能触发 v2: 同 IP 回环自探测结论(仅同公网 IP 时会跑一次)。 */
+   volatile int selfLoopbackState = 0;
+   volatile long firstSweepDoneMs = 0L;
+   volatile boolean peerConfirmedPunching = false;
+
+   /** 会话级 TCP SimOpen: 与周期推进解耦, 只启动一次。 */
+   final java.util.concurrent.atomic.AtomicBoolean sessionSimOpenStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+   volatile java.util.concurrent.CompletableFuture<?> sessionSimOpenFuture = null;
    /** 平滑切换已完成（直连已接管、TURN 已释放）。 */
    volatile boolean turnSwitchedToP2p = false;
    /** TURN 保活定时任务（teardown 必须取消，防任务泄漏）。 */
@@ -364,6 +423,13 @@ public class ConnectionManager {
 
    final AtomicInteger sessionPredictionOffCount = new AtomicInteger(0);
 
+   // 早触发证据字段
+   volatile long hostPunchingSinceMs;
+   volatile long hostTrickleFirstMs;
+   volatile long punchSentBaseline;
+   /** 本会话发包计数(仅注入 sink 的 puncher 计入)。 */
+   final java.util.concurrent.atomic.AtomicLong sessionPunchSentCount = new java.util.concurrent.atomic.AtomicLong();
+
    // 幽灵连接防护：joiner的"connected"就绪信令先于host桥建立到达时暂存，startHostUdpPunchBridge时消费
    final Set<String> peerReadyConfirmations = ConcurrentHashMap.newKeySet();
 
@@ -435,6 +501,11 @@ UdpSocketArray getOrCreateUdpArray(int requiredSize, boolean isEasySym, List<Str
       this.scheduler = scheduler;
 
       instance = this;
+
+      // 房主侧「被中继会话」的传输供应器：按中继者身份查当前传输。
+      // 中继者换道后 activeUdpTransports 里那一格指向新传输，房主侧桥跟着取即可完成换径，
+      // 本地 MC 连接不动 → 玩家无感。不需要新增任何信令。
+      P2PBridge.setRelayTransportLookup(this.activeUdpTransports::get);
 
       this.punchExecutor = Executors.newFixedThreadPool(8, r -> {
 
@@ -582,11 +653,19 @@ PunchProfile punchProfile() {
 
    }
 
+   /**
+    * 打洞是否应停止。语义：中继已把玩家接上了，但黄金期目标是打穿直连升级，
+    * 所以黄金期内一律视为"未停止"。各打洞判定统一走这里，别再各自读 connectionWon。
+    */
+   boolean isPunchStopped() {
+      return this.connectionWon.get() && !this.goldenPunchActive;
+   }
+
    boolean isPunchGenerationCurrent(RoomManager.RoomState state, int generation) {
       return this.roomManager.currentRoom.get() == state
          && this.connectionCycleActive.get()
          && this.punchGeneration.get() == generation
-         && !this.connectionWon.get();
+         && !this.isPunchStopped();
    }
 
 
@@ -663,7 +742,41 @@ public void clearHostPunchingState() {
 
 
 
-public void stopAllPunchingAfterHostBridge() {
+/**
+    * 实验室强制中继：清空已知对端映射, 让打洞无目标。
+    * 仅测试钩子调用。
+    */
+   public void labForceRelayMode() {
+      this.labForceRelay = true;
+      RoomManager.RoomState state = this.roomManager.currentRoom.get();
+      if (state != null && state != RoomManager.PENDING) {
+         state.roomInfo.clearPeerMappedAddresses();
+         state.roomInfo.setHostMappedAddress(null, 0);
+      }
+   }
+
+   void prearmJoinerSocket() {
+      JoinerPrearm.start(this);
+   }
+
+   /** 房主打洞组可复用的预收集 socket。 */
+   UdpHolePuncher takePrecollectedSocket() {
+      return HostPortPrecollect.takePrecollectedSocket(this);
+   }
+
+   void stopJoinerPrearm() {
+      JoinerPrearm.stop(this);
+   }
+
+   void startHostPortPrecollect(RoomManager.RoomState state) {
+      HostPortPrecollect.start(this, state);
+   }
+
+   void stopHostPortPrecollect() {
+      HostPortPrecollect.stop(this);
+   }
+
+   public void stopAllPunchingAfterHostBridge() {
       UdpPunchEngine.stopAllPunchingAfterHostBridge(this);
    }
 
@@ -696,11 +809,29 @@ public boolean isManualRelayInProgress() {
 
    final java.util.concurrent.atomic.AtomicInteger relayBatchIndex = new java.util.concurrent.atomic.AtomicInteger(0);
 
-   /** 玩家中继 v2 子通道分配计数（chan 1..7 循环；0 保留给本端自有会话）。 */
-   final java.util.concurrent.atomic.AtomicInteger relayMuxChanCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+   /**
+    * 玩家中继 v2 子通道独占分配表（chan 1..7；0 保留给本端自有会话）。
+    *
+    * <p>历史实现是 {@code 1 + counter++ % 7} 循环复用：计数器全房间一个，第 1 个和第 8 个
+    * 被中继房客会拿到同一个通道号，两条会话的字节就串进同一子通道——**双方一起损坏**。
+    * 一个房间确实可能有多个房客走中继（尤其房主是对称 NAT 时），这里改成真独占：
+    * 已被占用的通道号绝不再发；耗尽时返回 -1，由调用方诚实拒绝这次中继，
+    * 而不是悄悄覆盖别人的会话。
+    */
+   final java.util.concurrent.atomic.AtomicInteger relayMuxChanNext = new java.util.concurrent.atomic.AtomicInteger(1);
+   /** 当前被占用的通道号（1..7）。put 成功=占用，remove=释放。 */
+   final java.util.Set<Integer> relayMuxChansInUse =
+      java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
-int allocateRelayMuxChan() {
+   int allocateRelayMuxChan() {
       return RelayOrchestrator.allocateRelayMuxChan(this);
+   }
+
+   /** 释放一个通道号（会话收尾时必须调，否则 7 个槽位迟早被占满）。 */
+   void releaseRelayMuxChan(int chan) {
+      if (chan >= 1 && chan <= 7) {
+         relayMuxChansInUse.remove(chan);
+      }
    }
 
 
@@ -1121,7 +1252,16 @@ public void handleHolePunchOffer(String from, JsonObject data) {
 
 
 
-         state.roomInfo.setMyMappedIp(clientPublicIp);
+         // 登记全部可达族: 双栈时同族判定必须能取到与房主同族的那个
+         for (StunProbe.StunServerResult r : this.stunProbeResult.serverResults) {
+
+            if (r.reachable && r.mappedIp != null) {
+
+               state.roomInfo.setMyMappedIp(r.mappedIp);
+
+            }
+
+         }
 
          state.roomInfo.setMyMappedPort(clientMappedPort);
 
@@ -1515,7 +1655,15 @@ public void tryUdpPunch(
 
    ) {
 
-      if (this.connectionWon.get()) {
+      // 实验室强制中继：首次建连不发起 UDP 打洞，让编排器落到中继。
+      // 黄金期例外：中继已承载后要验证打洞能否打穿升级，必须放行。
+      if (this.labForceRelay && !this.goldenPunchActive) {
+         VoxLinkMod.LOGGER.info("[Lab] force-relay mode, skip UDP punch (cycle={})", cycle + 1);
+         return;
+      }
+
+      // 黄金期例外：中继已承载时 connectionWon=true，但正是要继续打洞找直连的时候。
+      if (this.connectionWon.get() && !this.goldenPunchActive) {
 
          VoxLinkMod.LOGGER.info("[Connection] Already connected, skip UDP punch (cycle={}, attempt={})", cycle + 1, attempt);
 
@@ -1698,6 +1846,12 @@ public void tryUdpPunch(
 
             myMappedAddr = myMapped2;
 
+            // 优先同族, 不丢 IPv6
+            StunProbe.PublicMappedAddress sameFam = preferSameFamilyAsHost(state, myMapped1, myMapped2);
+            if (sameFam != null) {
+               myMappedAddr = sameFam;
+            }
+
          } else {
 
             myMappedAddr = myMapped1 != null ? myMapped1 : myMapped2;
@@ -1781,7 +1935,7 @@ public void tryUdpPunch(
 
                this.signalingClient
 
-                  .registerRelayPeer(relayPeerId(state), state.roomInfo.getCode(), myNatType, myMappedAddr.ip(), myMappedAddr.port(), relayOk,
+                  .registerRelayPeer(relayPeerId(state), state.roomInfo.getCode(), state.roomInfo.getToken(), myNatType, myMappedAddr.ip(), myMappedAddr.port(), relayOk,
                      ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RELAY_MUX_V1) ? ProtocolNegotiator.CAP_RELAY_MUX_V1 : "");
 
                this.scheduleRelayRegistrationRenewal(state, myNatType, myMappedAddr.ip(), myMappedAddr.port());
@@ -1795,6 +1949,12 @@ public void tryUdpPunch(
             punchData.addProperty("joinerMappedIp", myMappedAddr.ip());
 
             punchData.addProperty("joinerMappedPort", myMappedAddr.port());
+
+            // 声明分批下发能力; 旧房主忽略未知字段
+            punchData.addProperty(
+               "caps",
+               ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_HOST_TRICKLE_V1) ? ProtocolNegotiator.CAP_HOST_TRICKLE_V1 : ""
+            );
 
             boolean joinerSymmetric = this.stunProbeResult != null && this.stunProbeResult.natType.isSymmetric() || joinerPunchSocketSymmetric;
 
@@ -1870,14 +2030,15 @@ public void tryUdpPunch(
             // 实测多socket×每cycle重发会撞服务器限流(RATE_LIMITED), 且连带把关键
             // 的 relay/turn 注册一起限流死(日志实证: 打洞失败的同时 relay/register 连续被拒)
             String punchInfoPayload = myMappedAddr.ip() + ":" + myMappedAddr.port();
-            long nowMs = System.currentTimeMillis();
+            long nowMono = MonotonicClock.nowMs();
             boolean skipDuplicatePunchInfo = punchInfoPayload.equals(this.lastPunchInfoPayload)
-               && nowMs - this.lastPunchInfoSendMs < 3000L;
+               && nowMono - this.lastPunchInfoSendMs < 3000L;
             if (skipDuplicatePunchInfo) {
                VoxLinkMod.LOGGER.debug("[Connection] punch_info unchanged ({}), skip duplicate send", punchInfoPayload);
             } else {
                this.lastPunchInfoPayload = punchInfoPayload;
-               this.lastPunchInfoSendMs = nowMs;
+               // 去重与 COVERAGE 起点共用同一单调时基
+               this.lastPunchInfoSendMs = nowMono;
                this.signalingClient.sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), false, "punch_info", punchData, "host");
             }
 
@@ -3639,11 +3800,16 @@ public void startFallbackMonitor(ConnectionFallback fallback, RoomManager.RoomSt
 
                if (relayFail) {
 
-                  ClientThread.runOnClientThread(() -> {
+                  // 过程类消息: 房主静默, 仅日志
+                  if (state != null && state.roomInfo != null && state.roomInfo.isHost()) {
+                     VoxLinkMod.LOGGER.info("[Connection] retry chat suppressed on host (reason={})", reasonKey);
+                  } else {
+                     ClientThread.runOnClientThread(() -> {
 
-                     ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable(reasonKey)));
+                        ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable(reasonKey)));
 
-                  });
+                     });
+                  }
 
                }
 
@@ -3776,6 +3942,72 @@ public void handleRelayReady(String from, JsonObject data) {
    /** UI 按钮专用打洞计时基准：会话首周期设一次、轮次/重启不复位；0=尚未开始（防 0/旧值误判成已超 20s）。 */
    public long getPunchUiStartMs() {
       return this.punchUiStartMs;
+   }
+
+   /** 本会话累计打洞发包数(由各 puncher 直接上报, 不含无关 puncher)。 */
+   public long sessionPunchSent() {
+      long v = this.sessionPunchSentCount.get();
+      return v > 0L ? v : 0L;
+   }
+
+   /** 打洞器每发一包上报一次。 */
+   /** 首轮完整扫描已完成(单调钟)。 */
+   void markFirstSweepDone() {
+      if (this.firstSweepDoneMs == 0L) {
+         this.firstSweepDoneMs = MonotonicClock.nowMs();
+      }
+   }
+
+   void addSessionPunchSent(long n) {
+      if (n > 0L) {
+         this.sessionPunchSentCount.addAndGet(n);
+      }
+   }
+
+   /** 首次到达时刻，重复不覆盖(单调时钟, 与 RelayEarlyTier 的 now 同源)。 */
+   void markHostPunchingSince() {
+      if (this.hostPunchingSinceMs == 0L) {
+         this.hostPunchingSinceMs = MonotonicClock.nowMs();
+      }
+   }
+
+   /** punch_info 最近发送时刻（COVERAGE 兜底）。 */
+   long lastPunchInfoSentMs() {
+      return this.lastPunchInfoSendMs;
+   }
+
+   /** 分批下发计时: more=true 只记首批, 收尾批才起算。 */
+   void markHostTrickleMapped(JsonObject data) {
+      boolean more = data != null
+         && data.has(HostTricklePlan.FIELD_MORE)
+         && !data.get(HostTricklePlan.FIELD_MORE).isJsonNull()
+         && data.get(HostTricklePlan.FIELD_MORE).getAsBoolean();
+      if (more) {
+         if (this.hostTrickleFirstMs == 0L) {
+            this.hostTrickleFirstMs = MonotonicClock.nowMs();
+         }
+         return;
+      }
+      markHostPunchingSince();
+   }
+
+   /** 选同族候选，无则 null。 */
+   static StunProbe.PublicMappedAddress preferSameFamilyAsHost(
+      RoomManager.RoomState state, StunProbe.PublicMappedAddress a, StunProbe.PublicMappedAddress b
+   ) {
+      if (state == null || state.roomInfo == null) {
+         return null;
+      }
+      String host = state.roomInfo.getHostMappedIp();
+      if (host == null) {
+         return null;
+      }
+      boolean aOk = a != null && PunchProfileCtrl.sameIpFamily(a.ip(), host);
+      boolean bOk = b != null && PunchProfileCtrl.sameIpFamily(b.ip(), host);
+      if (aOk && bOk) {
+         return b;
+      }
+      return bOk ? b : (aOk ? a : null);
    }
 
    /**
@@ -3918,6 +4150,31 @@ public void handleTurnBgPunch(String from, JsonObject data) {
    /** 直连通了：挂次路径（双收）→ 观测 20s 稳定 → promote 切发送 → 宽限后释放 TURN。 */
 private void onBgDirectPath(RoomManager.RoomState state, DatagramSocket socket, InetSocketAddress addr) {
       TurnCarrier.onBgDirectPath(this, state, socket, addr);
+   }
+
+   /**
+    * 黄金打洞打穿：中继正承载时改走"挂次路径→观测→提升"升级，而不是丢弃。
+    * @return true 表示 socket 已被升级链接管，调用方不要再走 CAS/建传输
+    */
+boolean tryGoldenUpgrade(RoomManager.RoomState state, DatagramSocket socket, InetSocketAddress addr) {
+      if (!this.goldenPunchActive || state == null) {
+         return false;
+      }
+      ReliableUdpTransport carrier = this.turnTransport;
+      String which = "turn";
+      if (carrier == null || !carrier.isConnected()) {
+         // 玩家中继承载（非 TURN）
+         carrier = P2PBridge.getJoinerCarrier();
+         which = "player";
+      }
+      if (carrier == null || !carrier.isConnected()) {
+         // 生产：打穿了却连不上承载，说明中继已塌，交给既有失败路径
+         VoxLinkMod.LOGGER.info("[GoldenPunch] punched but no live carrier, skip upgrade (target={})", addr);
+         return false;
+      }
+      boolean taken = TurnCarrier.onBgDirectPathVia(this, state, carrier, socket, addr, "GoldenPunch");
+      VoxLinkMod.LOGGER.info("[GoldenPunch] upgrade attempt carrier={} target={} taken={}", which, addr, taken);
+      return taken;
    }
 
    /** TURN 模式下的玩家中继热备：punch 通中继玩家后仅保存备用线路，不建桥、不动连接状态。 */
@@ -4210,14 +4467,17 @@ public void onRelayDisconnected(String peerA, String peerB) {
 
          this.activeUdpTransports.clear();
 
+         // 产品决策: 只静默过程类; 最终连接失败属于结果类, 房主也必须看见
+         boolean hostSide = state != null && state.roomInfo != null && state.roomInfo.isHost();
+         if (hostSide) {
+            VoxLinkMod.LOGGER.info("[Connection] final failure reached (host side, reason={})", reasonKey);
+         }
          ClientThread.runOnClientThread(() -> {
 
             ChatSink.chat(Text.translatable("voxlink.chat.error_prefix").append(Text.translatable(reasonKey)));
 
             if (state.roomInfo.isSameCgnat()) {
-
                ChatSink.chat(Text.translatable("voxlink.chat.same_cgnat_warning"));
-
             }
 
 
@@ -4340,10 +4600,34 @@ void leaveRoomOnFailure(RoomManager.RoomState state) {
 
       this.sessionPunchRecvEver.set(false);
       this.sessionPredictionOffCount.set(0);
+      // 跨会话时间戳/计数必须清空: 残留会让早触发在首个 tick 就命中
+      this.hostPunchingSinceMs = 0L;
+      this.hostTrickleFirstMs = 0L;
+      this.lastPunchInfoSendMs = 0L;
+      this.lastPunchInfoPayload = "";
+      this.punchSentBaseline = 0L;
+      this.sessionPunchSentCount.set(0);
+      this.turnSwitchRollbacks.set(0);
+      // 开关类残留会让下一位房客/下一次连接误判"已连上""已切P2P"
+      this.connectionWon.set(false);
+      this.turnSwitchedToP2p = false;
+      this.turnBgTicks.set(0);
+      // 新会话才重新允许一次 SimOpen
+      this.sessionSimOpenStarted.set(false);
+      this.sessionSimOpenFuture = null;
+      this.firstSweepDoneMs = 0L;
+      this.peerConfirmedPunching = false;
+      this.selfLoopbackState = 0;
 
       this.peerReadyConfirmations.clear();
 
       this.queuedJoinReplays.clear();
+
+      CompletableFuture<Void> pf = this.relayPrefetchFuture;
+      if (pf != null) {
+         pf.cancel(false);
+         this.relayPrefetchFuture = null;
+      }
 
    }
 
@@ -4367,6 +4651,21 @@ void leaveRoomOnFailure(RoomManager.RoomState state) {
       this.hostPunchContexts.clear();
       this.sessionPunchRecvEver.set(false);
       this.sessionPredictionOffCount.set(0);
+      this.hostPunchingSinceMs = 0L;
+      this.hostTrickleFirstMs = 0L;
+      this.lastPunchInfoSendMs = 0L;
+      this.lastPunchInfoPayload = "";
+      this.punchSentBaseline = 0L;
+      this.sessionPunchSentCount.set(0);
+      this.turnSwitchRollbacks.set(0);
+      this.connectionWon.set(false);
+      this.turnSwitchedToP2p = false;
+      this.turnBgTicks.set(0);
+      this.sessionSimOpenStarted.set(false);
+      this.sessionSimOpenFuture = null;
+      this.firstSweepDoneMs = 0L;
+      this.peerConfirmedPunching = false;
+      this.selfLoopbackState = 0;
       this.peerReadyConfirmations.clear();
       for (UdpHolePuncher p : this.activeHolePunchers.values()) {
 

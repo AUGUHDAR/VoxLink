@@ -1,5 +1,6 @@
 package icu.wuhui.voxlink.mixin;
 
+import icu.wuhui.voxlink.compat.PlatformImpl;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.platform.Text;
 import icu.wuhui.voxlink.room.RoomInfo;
@@ -161,7 +162,7 @@ public abstract class DirectConnectMixin extends Screen {
                               if (mc.player != null) {
                                  Text connMode = roomInfo.getConnectionMode();
                                  String reason = roomInfo.isConnectionFailed() && connMode != null
-                                    ? connMode.toPlainString()
+                                    ? PlatformImpl.resolveString(connMode)
                                     : Component.translatable("voxlink.connection.timeout_retry").getString();
                                  if (reason == null || reason.isEmpty()) {
                                     reason = Component.translatable("voxlink.connection.all_failed").getString();

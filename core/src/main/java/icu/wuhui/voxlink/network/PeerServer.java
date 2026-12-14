@@ -2,8 +2,26 @@ package icu.wuhui.voxlink.network;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.compat.GeyserCompat;
 import icu.wuhui.voxlink.compat.ViaCompat;
@@ -12,33 +30,33 @@ import icu.wuhui.voxlink.room.RoomInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.Executors;
-
+/// 本机 /info 服务。
+///
+/// 曾用 JDK HttpServer，其 HTTP-Dispatcher 线程非守护，JVM 退出时永远等它，
+/// 而关闭它的钩子又要等 JVM 开始退出 —— 互相等死，退出必被看门狗判崩溃。
+/// 改为自建 ServerSocket + 守护线程，语义不变。
 public class PeerServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("voxlink-peer");
     private static final Gson GSON = new Gson();
-    private static HttpServer httpServer;
-    private static int port = -1;
-    //debounce 保存executor引用 stop时关闭 避免反复启停累积线程
-    private static java.util.concurrent.ExecutorService peerExecutor = null;
+    private static final String INFO_PATH = "/info";
+    private static final int MAX_HEAD_BYTES = 16 * 1024;
+    private static final int HEAD_READ_TIMEOUT_MS = 5000;
+    private static final long STOP_GRACE_MS = 1000L;
+    private static final byte[] UNAUTHORIZED = "{\"error\":\"unauthorized\"}".getBytes(StandardCharsets.UTF_8);
+
+    private static volatile ServerSocket listener;
+    private static volatile Thread acceptThread;
+    private static volatile int port = -1;
+    private static volatile ExecutorService peerExecutor = null;
     private static volatile String cachedGameVersion = "";
     private static volatile int cachedProtocolVersion = 0;
     private static volatile List<Map<String, String>> cachedMods = Collections.emptyList();
 
     //Java21+用虚拟线程, Java17 fallback到cachedThreadPool, --release 17编译兼容
-    private static java.util.concurrent.ExecutorService newVirtualThreadExecutor() {
+    private static ExecutorService newVirtualThreadExecutor() {
         try {
             var m = Executors.class.getMethod("newVirtualThreadPerTaskExecutor");
-            return (java.util.concurrent.ExecutorService) m.invoke(null);
+            return (ExecutorService) m.invoke(null);
         } catch (Exception e) {
             return Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "voxlink-peer");
@@ -49,46 +67,17 @@ public class PeerServer {
     }
 
     public static synchronized int start() {
-        if (httpServer != null) return port;
+        if (listener != null) return port;
         try {
-            httpServer = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+            //Windows 上 backlog 太小会漏拒瞬时并发连接, 直接给足
+            ServerSocket socket = new ServerSocket(0, 200, InetAddress.getLoopbackAddress());
+            listener = socket;
             peerExecutor = newVirtualThreadExecutor();
-            httpServer.setExecutor(peerExecutor);
-            httpServer.createContext("/info", exchange -> {
-                String query = exchange.getRequestURI().getQuery();
-                String token = null;
-                if (query != null) {
-                    for (String param : query.split("&")) {
-                        String[] kv = param.split("=", 2);
-                        if (kv.length == 2 && "token".equals(kv[0])) {
-                            token = java.net.URLDecoder.decode(kv[1], StandardCharsets.UTF_8);
-                            break;
-                        }
-                    }
-                }
-                RoomInfo room = VoxLinkMod.getRoomManager() != null ? VoxLinkMod.getRoomManager().getCurrentRoom() : null;
-                // 安全修复：token 比较改常量时间（防 HTTP 接口 timing 侧信道逐字节猜测房间令牌）
-                boolean tokenValid = room != null && token != null
-                        && MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8), room.getToken().getBytes(StandardCharsets.UTF_8));
-                if (!tokenValid) {
-                    byte[] err = "{\"error\":\"unauthorized\"}".getBytes(StandardCharsets.UTF_8);
-                    exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(403, err.length);
-                    try (OutputStream os = exchange.getResponseBody()) {
-                        os.write(err);
-                    }
-                    return;
-                }
-                JsonObject info = buildInfo();
-                byte[] data = GSON.toJson(info).getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().set("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, data.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(data);
-                }
-            });
-            httpServer.start();
-            port = httpServer.getAddress().getPort();
+            port = socket.getLocalPort();
+            Thread t = new Thread(PeerServer::acceptLoop, "VoxLink-PeerAccept");
+            t.setDaemon(true);
+            acceptThread = t;
+            t.start();
             refreshCache();
             LOGGER.info("Peer server started, port {}", port);
             return port;
@@ -99,21 +88,182 @@ public class PeerServer {
     }
 
     public static synchronized void stop() {
-        if (httpServer != null) {
-            httpServer.stop(1);
-            httpServer = null;
-            port = -1;
+        ServerSocket server = listener;
+        listener = null;
+        port = -1;
+        if (server != null) {
+            try {
+                server.close();
+            } catch (IOException ignored) {
+            }
         }
-        //debounce 关闭executor 避免反复启停累积虚拟线程
-        if (peerExecutor != null) {
-            peerExecutor.shutdown();
-            peerExecutor.shutdownNow();
-            peerExecutor = null;
+        Thread t = acceptThread;
+        acceptThread = null;
+        if (t != null) {
+            t.interrupt();
+        }
+        ExecutorService executor = peerExecutor;
+        peerExecutor = null;
+        if (executor != null) {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(STOP_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                    executor.shutdownNow();
+                }
+            } catch (InterruptedException ie) {
+                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
     public static int getPort() {
         return port;
+    }
+
+    private static void acceptLoop() {
+        while (true) {
+            ServerSocket server = listener;
+            if (server == null || server.isClosed()) {
+                return;
+            }
+            Socket client;
+            try {
+                client = server.accept();
+            } catch (SocketException closed) {
+                return;
+            } catch (IOException e) {
+                //已关服就是正常收摊; 其余偶发错误小睡后续接, 别静默报废服务
+                if (server.isClosed()) {
+                    return;
+                }
+                LOGGER.debug("Peer accept error: {}", e.getMessage());
+                try {
+                    Thread.sleep(50L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                continue;
+            }
+            ExecutorService executor = peerExecutor;
+            try {
+                if (executor == null || executor.isShutdown()) {
+                    closeQuietly(client);
+                    return;
+                }
+                executor.execute(() -> handleConnection(client));
+            } catch (RuntimeException rejected) {
+                closeQuietly(client);
+            }
+        }
+    }
+
+    private static void handleConnection(Socket client) {
+        try (Socket socket = client) {
+            socket.setSoTimeout(HEAD_READ_TIMEOUT_MS);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            String head = readHead(in);
+            if (head == null) {
+                return;
+            }
+            int lineEnd = head.indexOf("\r\n");
+            String requestLine = lineEnd >= 0 ? head.substring(0, lineEnd) : head;
+            //请求行形如 "GET /info?token=x HTTP/1.1", 容忍多空格
+            String[] parts = requestLine.split(" +");
+            if (parts.length < 2) {
+                writeResponse(out, 400, "Bad Request", "text/plain", "bad request".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            String target = parts[1];
+            int queryAt = target.indexOf('?');
+            String path = queryAt >= 0 ? target.substring(0, queryAt) : target;
+            String query = queryAt >= 0 ? target.substring(queryAt + 1) : null;
+            if (!INFO_PATH.equals(path)) {
+                writeResponse(out, 404, "Not Found", "text/plain", "not found".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            RoomInfo room = VoxLinkMod.getRoomManager() != null ? VoxLinkMod.getRoomManager().getCurrentRoom() : null;
+            String roomToken = room != null ? room.getToken() : null;
+            String token = parseToken(query);
+            // 常量时间比较, 防逐字节猜测房间令牌
+            boolean tokenValid = roomToken != null && token != null
+                    && MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8), roomToken.getBytes(StandardCharsets.UTF_8));
+            if (!tokenValid) {
+                writeResponse(out, 403, "Forbidden", "application/json", UNAUTHORIZED);
+                return;
+            }
+            JsonObject info = buildInfo();
+            byte[] data = GSON.toJson(info).getBytes(StandardCharsets.UTF_8);
+            writeResponse(out, 200, "OK", "application/json", data);
+        } catch (SocketTimeoutException timeout) {
+            //读头超时: 丢弃该连接
+        } catch (Exception e) {
+            LOGGER.debug("Peer request failed: {}", e.getMessage());
+        }
+    }
+
+    private static String readHead(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(512);
+        int matched = 0;
+        byte[] end = {'\r', '\n', '\r', '\n'};
+        while (true) {
+            int b = in.read();
+            if (b < 0) {
+                return null;
+            }
+            buf.write(b);
+            if ((byte) b == end[matched]) {
+                matched++;
+                if (matched == end.length) {
+                    return buf.toString(StandardCharsets.ISO_8859_1.name());
+                }
+            } else {
+                // \r\n\r\n 无自重叠前缀, 失配只看当前字节是不是新的开头
+                matched = (byte) b == end[0] ? 1 : 0;
+            }
+            if (buf.size() > MAX_HEAD_BYTES) {
+                return null;
+            }
+        }
+    }
+
+    private static String parseToken(String query) {
+        if (query == null || query.isEmpty()) {
+            return null;
+        }
+        for (String param : query.split("&")) {
+            String[] kv = param.split("=", 2);
+            if (kv.length == 2 && "token".equals(kv[0])) {
+                try {
+                    return URLDecoder.decode(kv[1], StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException badEscape) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void writeResponse(OutputStream out, int status, String reason, String contentType, byte[] body)
+            throws IOException {
+        String head = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(head.getBytes(StandardCharsets.ISO_8859_1));
+        out.write(body);
+        out.flush();
+    }
+
+    private static void closeQuietly(Socket socket) {
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     public static void refreshCache() {

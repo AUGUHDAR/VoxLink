@@ -175,9 +175,31 @@ public final class StunNatClassifier {
       if (state == null || state.roomInfo == null) {
          return false;
       }
-      String mine = state.roomInfo.getMyMappedIp();
       String host = state.roomInfo.getHostMappedIp();
-      return mine != null && host != null && mine.equals(host);
+      if (host == null) {
+         return false;
+      }
+      // 同族比较: v4 对 v4, v6 对 v6; 双栈时不得拿 v6 映射比房主 v4
+      String mine = state.roomInfo.getMyMappedIpForFamily(host);
+      if (mine == null) {
+         return false;
+      }
+      // IPv6 文本有压缩/展开两种写法, 必须按字节地址比较
+      return sameAddress(mine, host);
+   }
+
+   static boolean sameAddress(String a, String b) {
+      if (a == null || b == null) {
+         return false;
+      }
+      if (a.equals(b)) {
+         return true;
+      }
+      try {
+         return java.net.InetAddress.getByName(a).equals(java.net.InetAddress.getByName(b));
+      } catch (Exception e) {
+         return false;
+      }
    }
 
    static NatClass classifyRemoteNatLogged(ConnectionManager cm, RoomManager.RoomState state) {

@@ -35,7 +35,9 @@ public final class ProtocolNegotiator {
     * 任一端旧版时线上字节格式与历史版本完全一致，且不通过该候选者做玩家中继。
     */
    public static final String CAP_RELAY_MUX_V1 = "relayMuxV1";
-   public static final Set<String> CURRENT_CAPABILITIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("relay", "ice_restart", "continuous_retry", CAP_PUNCH_AUTH_V1, CAP_OVERLAY_AUTH_V1, CAP_MOD_SYNC_V1, CAP_STD_TURN_V1, CAP_RELAY_MUX_V1)));
+   /** 房主分批下发 holepunch_mapped。 */
+   public static final String CAP_HOST_TRICKLE_V1 = "hostTrickleV1";
+   public static final Set<String> CURRENT_CAPABILITIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("relay", "ice_restart", "continuous_retry", CAP_PUNCH_AUTH_V1, CAP_OVERLAY_AUTH_V1, CAP_MOD_SYNC_V1, CAP_STD_TURN_V1, CAP_RELAY_MUX_V1, CAP_HOST_TRICKLE_V1)));
 
    private ProtocolNegotiator() {
    }
@@ -89,6 +91,11 @@ public final class ProtocolNegotiator {
    /** 房主侧能力是否声明 relayMuxV1（加入方视角：本端 joiner 传输是否可进 mux 模式）。 */
    public static boolean hostSupportsRelayMux(RoomInfo room) {
       return room != null && !room.isHostLegacy() && room.getHostCapabilities().contains(CAP_RELAY_MUX_V1);
+   }
+
+   /** 对端是否声明 hostTrickleV1。 */
+   public static boolean supportsHostTrickle(RoomInfo.PeerInfo peer) {
+      return peer != null && peer.capabilities != null && peer.capabilities.contains(CAP_HOST_TRICKLE_V1);
    }
 
    /** 本端自身能力表是否含指定能力（新构建恒真，保留入口以便未来按配置降级）。 */

@@ -37,6 +37,8 @@ import org.slf4j.LoggerFactory;
 
 public class UdpHolePuncher {
    private static final Logger LOGGER = LoggerFactory.getLogger("voxlink-punch");
+   // 全进程累计发包数
+   private static final java.util.concurrent.atomic.AtomicLong TOTAL_SENDS = new java.util.concurrent.atomic.AtomicLong();
    private static final ConcurrentHashMap<String, Long> BLACKLIST_WARN_AT = new ConcurrentHashMap<>();
    private static final byte[] MAGIC = new byte[]{86, 76};
    private static final byte TYPE_PUNCH = 1;
@@ -72,6 +74,10 @@ public class UdpHolePuncher {
    private volatile boolean skipFirewallDetection;
    private volatile PunchProfile profile;
    private volatile PunchParams punchParams;
+   private volatile java.util.function.LongConsumer sendCounter;
+   /** 首轮完整扫描完成回调(每实例只触发一次)。 */
+   private volatile Runnable onFirstSweepDone;
+   private final java.util.concurrent.atomic.AtomicBoolean firstSweepFired = new java.util.concurrent.atomic.AtomicBoolean(false);
    // HardSym洗牌表, 跨轮共享
    private int[] hardSymSprayTable;
    private int hardSymSprayCursor;
@@ -160,6 +166,23 @@ public class UdpHolePuncher {
       return this.authMac != null;
    }
 
+   /** 会话级发包计数回调; 未注入=不计入任何会话。 */
+   public void setOnFirstSweepDone(Runnable cb) {
+      this.onFirstSweepDone = cb;
+   }
+
+   public void setSendCounter(java.util.function.LongConsumer counter) {
+      this.sendCounter = counter;
+   }
+
+   /** 单包发送统一入口计数: 供 RELAY_COVERAGE 判据按会话统计。 */
+   private void countSend() {
+      java.util.function.LongConsumer c = this.sendCounter;
+      if (c != null) {
+         c.accept(1L);
+      }
+   }
+
    /** 构造控制报文：认证模式追加 4 字节截断 MAC（覆盖 type||nonce），否则保持旧 5 字节格式。 */
    private byte[] buildControl(byte type) {
       byte[] base = new byte[]{MAGIC[0], MAGIC[1], type, (byte)(this.sessionNonce >> 8), (byte)this.sessionNonce};
@@ -221,6 +244,38 @@ public class UdpHolePuncher {
    public int effectiveSendInterval() {
       PunchParams p = this.punchParams;
       return p != null && p.sendInterval > 0 ? p.sendInterval : this.profile().send.intervalMs;
+   }
+
+   /** 单目标节奏: 每包间隔。 */
+   public static final int FAST_START_INTERVAL_MS = 50;
+   /** 多端口轮加速窗口。 */
+   public static final long FAST_ROUND_WINDOW_MS = 2000L;
+
+   /** 一个逻辑周期内的包数; 周期墙钟不变。 */
+   public static int burstPackets(int intervalMs) {
+      return Math.max(1, intervalMs / FAST_START_INTERVAL_MS);
+   }
+
+   /** 多端口轮: 前2秒收紧轮间隔。 */
+   public static int roundIntervalFor(int baseIntervalMs, long elapsedMs) {
+      return elapsedMs < FAST_ROUND_WINDOW_MS ? Math.min(FAST_START_INTERVAL_MS, baseIntervalMs) : baseIntervalMs;
+   }
+
+   /** 加速窗口内多出的轮数; 保证总墙钟不变。 */
+   public static int extraFastRounds(int baseIntervalMs, long timeoutMs) {
+      if (baseIntervalMs <= FAST_START_INTERVAL_MS) {
+         return 0;
+      }
+      long window = Math.min(timeoutMs, FAST_ROUND_WINDOW_MS);
+      return (int)(window / FAST_START_INTERVAL_MS - window / baseIntervalMs);
+   }
+
+   /** 按墙钟折算的逻辑周期号。 */
+   public static int logicalCycle(long sendStartMs, int baseIntervalMs) {
+      if (baseIntervalMs <= 0) {
+         return 0;
+      }
+      return (int)((System.currentTimeMillis() - sendStartMs) / baseIntervalMs);
    }
 
    public int effectiveMinRounds() {
@@ -864,7 +919,18 @@ public class UdpHolePuncher {
       sendPkt(this.socket, packet);
    }
 
-   private static void sendPkt(DatagramSocket s, DatagramPacket pkt) {
+   /** 全进程累计发包数。 */
+   public static long totalPunchSends() {
+      return TOTAL_SENDS.get();
+   }
+
+   /** 实例发送: 计入本会话发包数。 */
+   private void sendPkt(DatagramSocket s, DatagramPacket pkt) {
+      sendPktRaw(s, pkt);
+      countSend();
+   }
+
+   private static void sendPktRaw(DatagramSocket s, DatagramPacket pkt) {
       for (int attempt = 0; attempt < 3; attempt++) {
          try {
             DatagramChannel ch = s.getChannel();
@@ -875,6 +941,7 @@ public class UdpHolePuncher {
                s.send(pkt);
             }
 
+            TOTAL_SENDS.incrementAndGet();
             return;
          } catch (IOException | RuntimeException var5) {
             // Windows对UDP socket有ICMP不可达锁存: 扫到未映射端口后路由器回ICMP, 下一次send
@@ -1189,7 +1256,15 @@ public class UdpHolePuncher {
    }
 
    public CompletableFuture<PunchResult> punchWithPortPrediction(String remoteIp, int basePort, int portRange, boolean fixedRange) {
-      this.punching.set(true);
+      // 单实例只允许一个状态机: 重叠调用会互相覆盖 activeResult/completed, 令先发起的 future 永不完成
+      if (!this.punching.compareAndSet(false, true)) {
+         LOGGER.warn(
+            "[UdpHolePuncher] punch already running on this socket, reject overlapping call: target={}:{}",
+            remoteIp,
+            basePort
+         );
+         return CompletableFuture.failedFuture(new IllegalStateException("punch already running on this puncher"));
+      }
       this.holeOpen.set(false);
       this.remoteReceived.set(false);
       this.localConfirmed.set(false);
@@ -1203,9 +1278,9 @@ public class UdpHolePuncher {
          this.remoteAddress = InetAddress.getByName(remoteIp);
          this.remotePort = basePort;
       } catch (Exception e) {
+         this.punching.set(false);
          return CompletableFuture.failedFuture(e);
       }
-
       observeBlacklistedTarget(this.remoteAddress, basePort);
       acquireSessionHit(this.remoteAddress, basePort, this);
 
@@ -1320,7 +1395,9 @@ public class UdpHolePuncher {
       Thread sendThread = new Thread(
          () -> {
             int cyclesPerformed = 0;
-            int maxTotalCycles = this.effectiveTimeoutMs() / this.effectiveSendInterval();
+            // 加速窗口多耗的轮次补回, 保证总墙钟不变
+            int maxTotalCycles = this.effectiveTimeoutMs() / this.effectiveSendInterval()
+               + (portPrediction ? extraFastRounds(this.effectiveSendInterval(), this.effectiveTimeoutMs()) : 0);
             int debugSendCount = 0;
             long sendStartMs = System.currentTimeMillis();
             LOGGER.info(
@@ -1331,15 +1408,24 @@ public class UdpHolePuncher {
             while (this.punching.get() && !this.holeOpen.get() && !this.sessionHitOther() && cyclesPerformed < maxTotalCycles) {
                if (portPrediction) {
                   int currentRange;
+                  // 逻辑周期按墙钟计: 加速窗口不得提前放宽端口范围
+                  int logicalCycle = logicalCycle(sendStartMs, this.effectiveSendInterval());
                   if (useFixedRange) {
                      currentRange = portRange;
                   } else {
-                     int rangeIdx = cyclesPerformed / this.profile().cyclesPerRange;
+                     int rangeIdx = logicalCycle / this.profile().cyclesPerRange;
+                     boolean atFullRange = rangeIdx >= this.profile().progressiveRanges.length - 1;
                      if (rangeIdx >= this.profile().progressiveRanges.length) {
                         rangeIdx = this.profile().progressiveRanges.length - 1;
                      }
 
                      currentRange = Math.min(this.profile().progressiveRanges[rangeIdx], portRange > 0 ? portRange : this.effectivePortRange());
+                     if (atFullRange && this.firstSweepFired.compareAndSet(false, true)) {
+                        Runnable cb = this.onFirstSweepDone;
+                        if (cb != null) {
+                           try { cb.run(); } catch (Exception e) { }
+                        }
+                     }
                   }
 
                   if (debugSendCount < 5) {
@@ -1373,7 +1459,28 @@ public class UdpHolePuncher {
                debugSendCount++;
 
                try {
-                  Thread.sleep(this.effectiveSendInterval());
+                  if (portPrediction) {
+                     // 多端口轮: 前2秒轮间隔收紧, 轮内每包间隔不变
+                     int base = this.effectiveSendInterval();
+                     long elapsed = System.currentTimeMillis() - sendStartMs;
+                     Thread.sleep(roundIntervalFor(base, elapsed));
+                  } else {
+                     // 单目标: 周期墙钟不变, 周期内均分为 interval/50 包
+                     int interval = this.effectiveSendInterval();
+                     int burst = burstPackets(interval);
+                     long burstStart = System.currentTimeMillis();
+                     for (int b = 1; b < burst; b++) {
+                        Thread.sleep(FAST_START_INTERVAL_MS);
+                        if (!this.punching.get() || this.holeOpen.get() || this.sessionHitOther()) {
+                           break;
+                        }
+                        this.sendControl((byte) 1);
+                     }
+                     long remain = interval - (System.currentTimeMillis() - burstStart);
+                     if (remain > 0) {
+                        Thread.sleep(remain);
+                     }
+                  }
                } catch (InterruptedException e) {
                   Thread.currentThread().interrupt();
                   break;
@@ -1504,6 +1611,64 @@ public class UdpHolePuncher {
       byte[] data = this.buildControl(type);
       DatagramPacket packet = new DatagramPacket(data, data.length, this.remoteAddress, this.remotePort);
       sendPkt(this.socket, packet);
+   }
+
+   /**
+    * 仅发一个 PUNCH, 不启动状态机: 用于房主首个 socket 尽早打开本端 NAT 映射。
+    * 打洞状态机仍由建组循环唯一持有; 对端若正好此时回 PUNCH/ACK, 包留在内核缓冲,
+    * 等建组接收线程起来后照常命中。
+    */
+   public boolean sendSinglePunch(String remoteIp, int remotePort) {
+      DatagramSocket s = this.socket;
+      if (s == null || s.isClosed() || remoteIp == null || remotePort <= 0) {
+         return false;
+      }
+      try {
+         InetAddress addr = InetAddress.getByName(remoteIp);
+         byte[] ctl = this.buildControl(TYPE_PUNCH);
+         DatagramPacket packet = new DatagramPacket(ctl, ctl.length, addr, remotePort);
+         sendPkt(s, packet);
+         return true;
+      } catch (Exception e) {
+         LOGGER.debug("[UdpHolePuncher] single punch failed: {}", e.getMessage());
+         return false;
+      }
+   }
+
+   /** 回环自探测: 从本 socket 发 PUNCH 到自己的公网映射, 收到自己的包即说明能回环。 */
+   public boolean probeSelfLoopback(String mappedIp, int mappedPort, long timeoutMs) {
+      DatagramSocket s = this.socket;
+      if (s == null || s.isClosed() || mappedIp == null || mappedPort <= 0) {
+         return false;
+      }
+      try {
+         InetAddress addr = InetAddress.getByName(mappedIp);
+         byte[] ctl = this.buildControl(TYPE_PUNCH);
+         int oldTimeout = s.getSoTimeout();
+         s.setSoTimeout((int) Math.max(50L, timeoutMs));
+         try {
+            sendPkt(s, new DatagramPacket(ctl, ctl.length, addr, mappedPort));
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            byte[] buf = new byte[64];
+            while (System.currentTimeMillis() < deadline) {
+               DatagramPacket p = new DatagramPacket(buf, buf.length);
+               try {
+                  s.receive(p);
+               } catch (java.net.SocketTimeoutException te) {
+                  break;
+               }
+               if (p.getLength() >= 3 && buf[0] == MAGIC[0] && buf[1] == MAGIC[1]) {
+                  return true;
+               }
+            }
+            return false;
+         } finally {
+            try { s.setSoTimeout(oldTimeout); } catch (Exception e) { }
+         }
+      } catch (Exception e) {
+         LOGGER.debug("[UdpHolePuncher] loopback probe error: {}", e.getMessage());
+         return false;
+      }
    }
 
    /** 起动行去重: 同一目标在时间窗内只保留首条 INFO(返回 false 时调用方降级 DEBUG), 换目标或超窗后重新允许 INFO。 */

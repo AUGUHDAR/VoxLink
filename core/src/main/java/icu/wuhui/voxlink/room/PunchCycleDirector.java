@@ -71,6 +71,51 @@ public final class PunchCycleDirector {
       return p != null ? p : PunchProfile.DEFAULT;
 
    }
+   /**
+    * 黄金期启动: 用前台周期导演从中继时的现场继续打洞。
+    * 复用 runConnectionCycle 的全部能力(多 socket 分组 / 逐级升级 / 反向打洞)。
+    */
+   static void beginGoldenPunch(ConnectionManager cm, RoomManager.RoomState state) {
+      String from = cm.savedConnectionFrom;
+      if (from == null || from.isEmpty()) {
+         from = state.roomInfo.isHost() ? null : "host";
+      }
+      cm.goldenPunchActive = true;
+      VoxLinkMod.LOGGER.info("[GoldenPunch] restart foreground punch cycle from saved state (from={})", from);
+      // 从 cycle=0 起算：此前打洞已把轮次耗尽（cycle>=maxCycles），沿用会让本周期
+      // 直接落进"超过最大周期"分支，黄金期一个打洞周期都跑不起来。
+      runConnectionCycle(
+         cm, state, from,
+         cm.savedConnectionHostIpv6, cm.savedConnectionHostIp,
+         cm.savedConnectionHostPort, cm.savedConnectionHostMappedIp, cm.savedConnectionHostMappedPort,
+         0
+      );
+   }
+
+   /** 黄金期强度: 全程沿用前台节奏, 不做降频。 */
+   static void applyGoldenIntensity(ConnectionManager cm, int phase) {
+      // 两阶段均保持前台节奏: 不做任何削弱
+      cm.goldenPunchWeakProfileApplied = false;
+   }
+
+   /** 黄金期结束: 停掉前台周期与打洞器。 */
+   static void endGoldenPunch(ConnectionManager cm) {
+      if (!cm.goldenPunchActive) {
+         return;
+      }
+      cm.goldenPunchActive = false;
+      cm.goldenPunchWeakProfileApplied = false;
+      cm.connectionCycleActive.set(false);
+      for (UdpHolePuncher p : cm.activeHolePunchers.values()) {
+         if (p != null) {
+            try { p.stopPunch(); } catch (Exception e) { }
+         }
+      }
+      cm.activeHolePunchers.clear();
+      UdpHolePuncher.clearAllSessionHits();
+      VoxLinkMod.LOGGER.info("[GoldenPunch] foreground punch stopped");
+   }
+
    static void runConnectionCycle(ConnectionManager cm, 
 
       RoomManager.RoomState state, String from, String hostIpv6, String hostIp, int hostPort, String hostMappedIp, int hostMappedPort, int cycle
@@ -95,7 +140,9 @@ public final class PunchCycleDirector {
 
       cm.savedConnectionHostMappedPort = hostMappedPort;
 
-      if (cm.connectionWon.get()) {
+      // 黄金期例外：中继承载期间 connectionWon 已为 true，但目标是打穿直连后升级。
+      // 不放开这道门，GoldenPunch 一个包都不会发（中继一通就永不尝试直连）。
+      if (cm.connectionWon.get() && !cm.goldenPunchActive) {
 
          VoxLinkMod.LOGGER.info("[Connection] Connected, skip cycle {}", cycle + 1);
 
@@ -167,8 +214,11 @@ public final class PunchCycleDirector {
 
          } else {
 
-            cm.connectionWon.set(false);
-
+            // 黄金期例外：中继正承载，connectionWon 表示"中继已连"这一事实，不得清掉。
+            // 清掉会让承载判定错乱（isUsingRelay/后续救援全走错分支）。
+            if (!cm.goldenPunchActive) {
+               cm.connectionWon.set(false);
+            }
             ConnectionState.transitionTo(ConnectionState.STUN_PROBE, "周期" + (cycle + 1) + "/" + maxCycles);
 
             if (cycle == 0) {
@@ -279,7 +329,7 @@ public final class PunchCycleDirector {
 
                      Text current = probingState.roomInfo.getConnectionMode();
 
-                     if (current != null && current.toPlainString().equals(Text.translatable("voxlink.connection.probing").toPlainString())) {
+                     if (Text.translatable("voxlink.connection.probing").equals(current)) {
 
                         probingState.roomInfo.setConnectionMode(Text.translatable("voxlink.connection.punching"));
 
@@ -332,9 +382,17 @@ public final class PunchCycleDirector {
 
    ) {
 
+      // 实验室强制中继：首次建连时跳过直连波次，让编排器落到中继。
+      // 黄金期例外：中继已承载后要验证"打洞能否打穿并升级"，此时必须放行。
+      if (cm.labForceRelay && !cm.goldenPunchActive) {
+         VoxLinkMod.LOGGER.info("[Lab] force-relay mode, skip connection wave step={}", step);
+         return;
+      }
+
       if (cm.roomManager.currentRoom.get() == state) {
 
-         if (cm.connectionWon.get()) {
+         // 黄金期例外：中继承载时 connectionWon=true，但仍要继续打洞直连。
+         if (cm.connectionWon.get() && !cm.goldenPunchActive) {
 
             VoxLinkMod.LOGGER.info("[Connection] Connected, skip Wave step (cycle={}, step={})", cycle + 1, step);
 
@@ -687,7 +745,9 @@ public final class PunchCycleDirector {
 
                      int tcpTargetPort = hostPort > 0 ? hostPort : hostMappedPort;
 
-                     wave2Futures.add(tcpSimFallback.tryTcpSimultaneousOpen(hostMappedIp, tcpTargetPort, simLocalPort));
+                     // 周期解耦: SimOpen(5×3s) 最长 15s, 不得卡住周期推进;
+                     // 作为会话级并行任务独立跑, 结果仍可抢先建链
+                     startSessionSimOpen(cm, state, tcpSimFallback, hostMappedIp, tcpTargetPort, simLocalPort);
 
                   }
 
@@ -799,7 +859,7 @@ public final class PunchCycleDirector {
 
                      if (cm.roomManager.currentRoom.get() == state) {
 
-                        if (!cm.connectionWon.get()) {
+                        if (!cm.isPunchStopped()) {
 
                            VoxLinkMod.LOGGER.info("[Connection] Wave 2: All TCP fallbacks failed, enter next cycle");
 
@@ -824,6 +884,33 @@ public final class PunchCycleDirector {
       }
 
    }
+   /**
+    * 会话级 TCP SimOpen: 只启动一次, 不进入周期 allOf。
+    * 命中后照常建桥; 未命中不阻塞下一周期。
+    */
+   static void startSessionSimOpen(ConnectionManager cm, RoomManager.RoomState state,
+                                   ConnectionFallback fallback, String ip, int port, int localPort) {
+      if (!cm.sessionSimOpenStarted.compareAndSet(false, true)) {
+         return;
+      }
+      cm.sessionSimOpenFuture = fallback.tryTcpSimultaneousOpen(ip, port, localPort)
+         .whenComplete((result, ex) -> {
+            try {
+               if (ex != null || result == null || !result.success) {
+                  VoxLinkMod.LOGGER.info("[Connection] session SimOpen finished without win: {}",
+                     ex != null ? ex.getMessage() : (result != null ? result.failureReason : "null"));
+                  return;
+               }
+               if (cm.roomManager.currentRoom.get() == state && cm.connectionWon.compareAndSet(false, true)) {
+                  VoxLinkMod.LOGGER.info("[Connection] session SimOpen won ({}:{})", ip, port);
+                  cm.connectViaBridge(state, result);
+               }
+            } catch (Exception e) {
+               VoxLinkMod.LOGGER.debug("[Connection] session SimOpen completion error: {}", e.getMessage());
+            }
+         });
+   }
+
    static void tryUdpPunch(ConnectionManager cm, 
 
       RoomManager.RoomState state,
@@ -857,7 +944,7 @@ public final class PunchCycleDirector {
 
    ) {
 
-      if (cm.connectionWon.get()) {
+      if (cm.isPunchStopped()) {
 
          VoxLinkMod.LOGGER.info("[Connection] Connected, skip next cycle");
 
@@ -1043,23 +1130,19 @@ public final class PunchCycleDirector {
 
    }
    static void startSimpleReversePunch(ConnectionManager cm, RoomManager.RoomState state) {
-
-      UdpHolePuncher puncher = new UdpHolePuncher();
-
-      cm.applyPunchTemplate(puncher);
-
-
-
-      try {
-
-         puncher.createSocket();
-
-      } catch (Exception e) {
-
-         VoxLinkMod.LOGGER.error("[ReversePunch] Create punch socket failed: {}", e.getMessage());
-
-         return;
-
+      // 优先用加入时预布防的 socket: 映射已在信令往返期间采好, 省一次 STUN
+      JoinerPrearm.Prearmed prearmed = JoinerPrearm.take(cm);
+      UdpHolePuncher puncher = prearmed != null ? prearmed.puncher : null;
+      StunProbe.PublicMappedAddress[] prearmedQuad = prearmed != null ? prearmed.quad : null;
+      if (puncher == null) {
+         puncher = new UdpHolePuncher();
+         cm.applyPunchTemplate(puncher);
+         try {
+            puncher.createSocket();
+         } catch (Exception e) {
+            VoxLinkMod.LOGGER.error("[ReversePunch] Create punch socket failed: {}", e.getMessage());
+            return;
+         }
       }
 
 
@@ -1068,11 +1151,21 @@ public final class PunchCycleDirector {
 
       List<String> quadStun = cm.stunUrlsProbedFirst();
 
-      StunProbe.PublicMappedAddress[] quadResult = StunProbe.discoverMappedAddressQuad(
+      StunProbe.PublicMappedAddress[] quadResult = prearmedQuad;
 
-         puncher.getSocket(), quadStun.get(0), quadStun.get(1), quadStun.get(2), quadStun.get(3)
+      if (quadResult == null) {
 
-      );
+         quadResult = StunProbe.discoverMappedAddressQuad(
+
+            puncher.getSocket(), quadStun.get(0), quadStun.get(1), quadStun.get(2), quadStun.get(3)
+
+         );
+
+      } else {
+
+         VoxLinkMod.LOGGER.info("[ReversePunch] reuse prearmed STUN mapping (skipped one probe)");
+
+      }
 
       StunProbe.PublicMappedAddress myMapped1 = quadResult[0] != null ? quadResult[0] : (quadResult[2] != null ? quadResult[2] : quadResult[3]);
 
@@ -2033,6 +2126,13 @@ public final class PunchCycleDirector {
          }
 
          long delay = ConnectionManager.JOIN_RETRY_BACKOFF_MS[Math.min(attempt - 1, ConnectionManager.JOIN_RETRY_BACKOFF_MS.length - 1)];
+         // 服务端限流窗口是分钟级：Retry-After 说明还要等多久，固定短退避必然再撞同一堵墙。
+         if (cause instanceof RoomManager.TransientException) {
+            int retryAfterSec = ((RoomManager.TransientException) cause).retryAfterSec;
+            if (retryAfterSec > 0) {
+               delay = Math.max(delay, retryAfterSec * 1000L);
+            }
+         }
          icu.wuhui.voxlink.ui.UiLogBus.push(1, "voxlink.logui.join_retry", new Object[]{attempt + 1, ConnectionManager.JOIN_TRANSIENT_MAX_ATTEMPTS});
          VoxLinkMod.LOGGER.warn("[joinRoom] retrying in {}ms (attempt {}/{})", new Object[]{delay, attempt + 1, ConnectionManager.JOIN_TRANSIENT_MAX_ATTEMPTS});
          CompletableFuture<Void> next = new CompletableFuture<>();

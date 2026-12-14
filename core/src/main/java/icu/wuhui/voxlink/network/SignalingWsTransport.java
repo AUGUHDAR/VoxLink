@@ -362,6 +362,21 @@ icu.wuhui.voxlink.ui.UiLogBus.push(0, "voxlink.logui.signaling_connecting");
    }
 
    private void onDisconnected() {
+      onDisconnected(null);
+   }
+
+   /**
+    * 断开收尾。source 非空时只处理"属于当前连接"的回调——
+    * 看门狗判死半开连接后，旧 socket 迟到的 onClose 不能把刚重连好的新连接拆掉。
+    */
+   private void onDisconnected(WebSocket source) {
+      if (source != null) {
+         WebSocket current = this.webSocket;
+         if (current != null && current != source) {
+            VoxLinkMod.LOGGER.debug("[WS] 忽略旧连接的断开回调");
+            return;
+         }
+      }
       boolean wasConnected = this.connected.getAndSet(false);
       this.webSocket = null;
       // 所有在途请求以网络错误完成，由上层降级 HTTP
@@ -512,6 +527,16 @@ icu.wuhui.voxlink.ui.UiLogBus.push(0, "voxlink.logui.signaling_connecting");
 
       @Override
       public void onOpen(WebSocket webSocket) {
+         // 迟到的 onOpen（握手超时后底层仍完成）不得覆盖已建立的新连接
+         WebSocket current = SignalingWsTransport.this.webSocket;
+         if (current != null && current != webSocket && SignalingWsTransport.this.connected.get()) {
+            VoxLinkMod.LOGGER.debug("[WS] 忽略迟到的 onOpen（已有活连接）");
+            try {
+               webSocket.abort();
+            } catch (Exception ignored) {
+            }
+            return;
+         }
          SignalingWsTransport.this.onConnected(webSocket);
          webSocket.request(1);
          WebSocket.Listener.super.onOpen(webSocket);
@@ -546,12 +571,12 @@ icu.wuhui.voxlink.ui.UiLogBus.push(0, "voxlink.logui.signaling_connecting");
       @Override
       public void onError(WebSocket webSocket, Throwable error) {
          VoxLinkMod.LOGGER.debug("[WS] onError: {}", error.getMessage());
-         SignalingWsTransport.this.onDisconnected();
+         SignalingWsTransport.this.onDisconnected(webSocket);
       }
 
       @Override
       public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-         SignalingWsTransport.this.onDisconnected();
+         SignalingWsTransport.this.onDisconnected(webSocket);
          return CompletableFuture.completedFuture(null);
       }
    }
