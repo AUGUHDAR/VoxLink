@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.15.5'
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
 }
 
 version = project.mod_version + "-fabric"
@@ -10,6 +10,8 @@ base {
 }
 
 repositories {
+    // Mojang 私有工件（lwjgl-*-mojang-* 等）只在 Mojang 自己的库里，central 没有。
+    maven { url 'https://libraries.minecraft.net' }
     mavenCentral()
     // // e4mc 封存(2026-10-05): Skye 拒绝外部使用其基础设施, 待自建 quiclime 兼容中继后启用; 启用步骤见记忆 voxlink-e4mc-propagation-landmines
     // maven { url 'https://maven.is-quite.gay/' }
