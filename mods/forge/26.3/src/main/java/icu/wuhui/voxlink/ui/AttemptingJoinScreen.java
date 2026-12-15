@@ -252,7 +252,7 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
 
       // 取消加入必须撤销日志上传定时器：否则 90s 后 runUpload 照跑，
       // 玩家"取消了还上传日志"
-      icu.wuhui.voxlink.network.      LogUploadManager.disarm();
+      icu.wuhui.voxlink.network.LogUploadManager.disarm();
       this.active = false;
       VoxLinkMod.getRoomManager().leaveRoom("取消加入");
       Minecraft.getInstance().gui.setScreen(this.parent);

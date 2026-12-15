@@ -678,7 +678,7 @@ public class ModSyncSelectScreen extends VoxLinkScreenBase {
 
    @Override
    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
-      super.render(graphics, mouseX, mouseY, partialTick);
+      super.extractRenderState(graphics, mouseX, mouseY, partialTick);
       int centerX = this.width / 2;
       this.drawCenteredClipped(graphics, this.title.getString(), centerX, 10, VoxLinkColors.WHITE);
       this.drawCenteredClipped(graphics, Component.translatable(
