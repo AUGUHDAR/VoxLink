@@ -10,8 +10,6 @@ Play with your friends, or find new ones in the lobby :D
 | Official Website | https://link.voxdev.top/ |
 | Standalone App | https://github.com/AUGUHDAR/VoxLink-app |
 | Standalone App (Gitee mirror) | https://gitee.com/AUGUHDAR/VoxLink-app |
-| GitHub | https://github.com/AUGUHDAR/VoxLink |
-| Gitee | https://gitee.com/AUGUHDAR/VoxLink |
 | MC Wiki (mcmod.cn) | https://www.mcmod.cn/class/28295.html |
 | Modrinth | https://modrinth.com/mod/voxlink |
 | CurseForge | https://www.curseforge.com/minecraft/mc-mods/voxlink |
@@ -22,72 +20,77 @@ Play with your friends, or find new ones in the lobby :D
 
 ## How to play
 
-Open your world, create a room, get a **6-digit code**, send it to your friend, they type it in, done. No port forwarding, no router stuff, no server, you don't even need to know what a public IP is. Install mod, make room, send code, that's it.
+Open your world to LAN, create a room, get a **6-digit code**, and send it to your friend. They enter the code and join. No port forwarding, no router settings, no server, and no need to know what a public IP is. Install the mod, make a room, share the code, that's it.
 
-Starting from **1.0.4**, VoxLink works with **Terracotta** — an external P2P networking tool. It's optional and not required; you're advised to download and enable it from the settings screen. It can interop with other tools that support Terracotta, and if you enter a native VoxLink room, VoxLink's own punching runs in parallel with Terracotta.
+Usually it connects within seconds. Connection speed and success rate depend on both sides' network: same-ISP home broadband works almost every time, while campus networks, office networks and phone hotspots can be less reliable. When direct punching fails, VoxLink falls back to peer relay or TURN relay automatically. If the first attempt is flaky, restarting the game on both sides can refresh NAT ports. Punching strategies are still being improved.
 
-Terracotta is developed by [burningtnt](https://github.com/burningtnt/Terracotta) under AGPL-3.0 — huge thanks! The binary is downloaded from its official releases and SHA-256 verified. Note: due to technical limits (sandboxing), Terracotta can't run on Android devices for now — we may look into ways around it later (and due to the VM limitation, it can't read the launcher's own Terracotta either).
+## Terracotta
 
-> Usually connects within seconds — connection time and success rate depend on both sides' network: same ISP home broadband almost always works, campus WiFi, office network, phone hotspot may fluctuate. If direct connection struggles, the mod automatically falls back to peer relay or TURN relay. First connection a bit flaky? Both restart the game to refresh NAT ports. We're improving the punch strategies every update, with multiple fallbacks to keep most setups connected.
+Starting from **1.0.4**, VoxLink works alongside **Terracotta** (optional, not required). You can download and enable it in the settings screen. It lets VoxLink connect with other Terracotta-based tools, and in native VoxLink rooms both punching methods run in parallel.
 
+Terracotta is developed by [burningtnt](https://github.com/burningtnt/Terracotta) under AGPL-3.0. Its binary is downloaded from official releases and verified with SHA-256. Due to sandboxing, Terracotta can't run on Android for now. Inside VoxLink it also can't read the Terracotta copy bundled with your launcher.
 
-## Fallback & Relay
+## When punching fails
 
-**Available in VoxLink 1.0.0+**
+- **Reverse punch**: when one side's NAT blocks forward punching, the other side sends the connection request the opposite way.
+- **Peer relay**: if direct connection isn't possible (both sides on symmetric NAT, for example), VoxLink picks a player with a suitable connection from public rooms and relays traffic through their client. Traffic never goes through the server, and the relay player shouldn't notice any real impact.
+- **TURN relay**: for networks where hole punching keeps failing, traffic goes through a public relay server. Starting from **1.2.0**, VoxLink switches to TURN automatically when needed. While on relay, it keeps trying P2P in the background for 6 minutes and switches back smoothly if it succeeds; builds before 1.2.3 retry for 10 minutes.
 
-When direct punching fails, VoxLink doesn't give up. Three tricks up its sleeve:
+Relay can be turned off in settings at any time. With it off, your client neither relays for others nor uses other players as relay.
 
-- **Reverse punch** — if one side's NAT is being annoying for forward punching, the other side fires back a reverse punch to sneak around it.
-- **Peer relay** — if both of you just can't connect directly (like both on symmetric NAT), VoxLink picks a player with suitable network conditions from whoever's online in the public rooms right now and uses them as a relay node. Traffic flows through their client, **never through the server**. The relay player won't feel a thing.
-- **TURN relay** — added in **1.1.3**. After 20 seconds of punching, a "use relay" button shows up and a public relay server carries the traffic. From **1.2.0** the switch to relay is fully automatic, no button needed. P2P keeps punching in the background for 10 minutes afterwards and switches back smoothly if it succeeds. Relay servers are a limited resource — if you've got a spare public server, donations welcome~
+Thanks to **XIOPNM**, who joined over 300 remote tests out of 700+ total.
 
-Relay can be toggled off anytime in settings. Turn it off and you won't relay for others, but you also can't use others as relay. Fair enough right?
+## Host mod sync
 
-Big thanks to **XIOPNM**, who joined **300+ remote multiplayer tests** out of **700+ total**.
+Added in **1.1.2**. When joining a room, VoxLink can fetch the host's mod list and download the mods you're missing. Restart Minecraft manually after downloading.
 
-## Grab the host's mods
+Up to 1.1.9, lookups and downloads used Modrinth. **1.2.0+** added CurseForge. On **1.2.3+**, if a mod downloads too slowly or isn't listed on either platform, VoxLink can pull it straight from the host's mods folder through a relay server after you agree to it.
 
-Added in **1.1.2**. When joining a room, VoxLink fetches the host's mod list and offers to download the ones you're missing — you'll need to restart the game manually afterwards. Version lookups went through the Modrinth API up to 1.1.9; **1.2.0+** adds CurseForge.
+VoxLink checks dependency completeness and catches version differences between your mods and the host's, but it cannot detect mod conflicts or crash risks. Joining a stranger's room that forces client-side mods is safer with a clean instance (VoxLink and Fabric API only). The feature can be turned off in the simple settings page.
 
-Only dependency completeness is checked — local vs host mod version differences are detected, but mod-compatibility conflicts and crash risks are not. If you're joining a stranger's room full of forced client-side mods, consider joining with a clean client (just VoxLink + Fabric API) to avoid crashes. Can be turned off in the simple settings page.
+## Rooms and lobby
 
-## Rooms
+Rooms have no player limit and offline players can join too. Public room names and custom tags go through AI moderation before they show up. In our tests, ping between Guangdong and Jiangxi was around 15–20 ms; actual latency depends on both networks.
 
-Rooms have no player limit, offline players work too. Once the lobby is open, room names and custom tags get AI checked before being shown. Latency tested around **15-20ms** between Guangdong and Jiangxi, depends on your network.
+Public rooms appear in the lobby with tags for filtering. The lobby doesn't expose player IPs. You can browse it on the web or in game: copy the room code from the web, or join directly from the mod.
 
-You can set your room to public when creating it, shows up in the lobby. Lobby **doesn't leak your IP** or anything, still all P2P. Got tags to help you find the right room. Both the web panel and the in-game client can browse the room list — copy the room code from the web, or join directly from the client.
+Since **1.2.0**, the lobby also lists interop rooms from **Happy Link**. You can join Happy Link rooms directly from VoxLink, and the other way around. Happy Link also provides a TURN relay server for VoxLink.
 
 ## Compatibility
 
-Works with Simple Voice Chat (good to go!), ViaFabric (and the whole ViaVersion family). It also works with the Chinese mod **古人穿越**.
+Works with Simple Voice Chat and ViaFabric (plus the rest of the ViaVersion family).
 
-Now supports **Forge, NeoForge, and Fabric 1.20+** — every version from 1.20 up, with more to come. The mod itself is multilingual — pick yours: English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, German, Spanish, Russian, Portuguese (Brasil), Arabic, and Classical Chinese (Wenyanwen).
+Supports **Forge, NeoForge and Fabric** on Minecraft **1.20 and above**. The mod includes 12 languages: English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, German, Spanish, Russian, Portuguese (Brazil), Arabic and Classical Chinese.
 
-## Standalone App
+## Standalone app
 
-There's also a separate VoxLink app that works across **any version** — no mod installation needed. It even tunnels other games, and runs on Linux, Windows and macOS. Grab it from the links above. (Developers: there's a CLI build of the app too, welcome to use it.)
+There's also a separate VoxLink app that works across game versions and can even tunnel other games. It runs on Windows, Linux, macOS and Android, with no mod installation needed. Download or browse the source from the links above. A CLI build is available for developers.
 
 ## Found a bug?
 
-Go to `https://github.com/AUGUHDAR/VoxLink/issues`, bring your logs, both host and joiner:
+Report it on GitHub: https://github.com/AUGUHDAR/VoxLink/issues
+
+Please attach the logs from both host and joiner:
 
 ```
-.minecraft/versions/<your_version>/logs/latest.log
+.minecraft/versions/<version>/logs/latest.log
 ```
 
-**Starting from 1.1.0**, logs are automatically uploaded to help us improve punch success rates. You can disable this in settings. VoxLink never uploads or exposes your private info. You can also report or suggest things in-game — the feedback screen arrived in **1.1.7**.
+Starting from **1.1.0**, logs are uploaded automatically to help improve punch success rates. You can turn this off in settings. VoxLink doesn't upload or expose private information. In-game feedback arrived in **1.1.7**.
 
-Also tell us your network setup — home broadband? Campus WiFi? Hotspot? Without logs I'm just guessing what's going on on your end.
+Mention both sides' network type (home broadband, campus network, phone hotspot, etc.) when reporting. It makes issues much easier to track down.
 
 ## How it works
 
-**UDP hole punching + STUN** for NAT detection — since **1.0.9**, VoxLink probes the network environment and NAT type before punching and picks the best strategy. Punch strategy inspired by EasyTier, custom **reliable UDP transport** for MC traffic after connection. Signaling server only swaps addresses at handshake, game data is 100% P2P never touches the server. Pure Java, no native deps, runs on Windows / Linux / macOS / Android. Some code generated with AI help.
+Before punching, VoxLink probes the local network and NAT type, then picks the best punching strategy. The strategy takes some inspiration from EasyTier. After the connection is up, Minecraft traffic runs over VoxLink's own reliable UDP transport.
+
+The signaling server only exchanges addresses during connection setup. Game data stays peer-to-peer and never passes through the server. The mod is pure Java with no native dependencies and runs on Windows, Linux, macOS and Android. Some code was written with help from AI.
 
 Website: `https://link.voxdev.top/`
 
 ## Server address migration
 
-> **Note: starting November 11, 2026, versions below 1.2.1 will no longer be able to connect.** Open voxlink.json in your config folder and change the serverUrl field from `https://p2p.wuhui.icu` to `https://link.voxdev.top`, or upgrade to **1.2.1+** to keep playing. 1.2.1+ is out of Beta.
+> **Starting November 11, 2026, versions below 1.2.1 can no longer connect.** Update to **1.2.1 or later**, or open `config/voxlink.json` and change `serverUrl` from `https://p2p.wuhui.icu` to `https://link.voxdev.top`. Versions 1.2.1 and above are out of beta.
 
 ---
 
@@ -104,8 +107,6 @@ Website: `https://link.voxdev.top/`
 | 官网 | https://link.voxdev.top/ |
 | 独立应用端 | https://github.com/AUGUHDAR/VoxLink-app |
 | 独立应用端（Gitee 镜像） | https://gitee.com/AUGUHDAR/VoxLink-app |
-| GitHub | https://github.com/AUGUHDAR/VoxLink |
-| Gitee | https://gitee.com/AUGUHDAR/VoxLink |
 | MC百科 | https://www.mcmod.cn/class/28295.html |
 | Modrinth | https://modrinth.com/mod/voxlink |
 | CurseForge | https://www.curseforge.com/minecraft/mc-mods/voxlink |
@@ -116,68 +117,74 @@ Website: `https://link.voxdev.top/`
 
 ## 如何游玩
 
-打开你的存档，创建房间，获得一个 **6位房间码**，发给好友，好友输入即可。无需端口映射，无需改路由器，无需服务器，你甚至不需要知道公网IP是什么。装模组，建房间，发房间码，就这么简单。
+打开存档并开启局域网，创建房间，得到一个 **6 位房间码**，发给好友，对方输入即可加入。不需要端口映射，不用改路由器，不用租服务器，也不必知道公网 IP 是什么。装好模组，创建房间，分享房间码就行。
 
-在 **1.0.4** 及以上版本，VoxLink 兼容了 **Terracotta（陶瓦）**（非依赖，非必装）。建议在设置界面下载并启用陶瓦，可以与其他支持陶瓦的工具进行互通；如果进入的是 VoxLink 的原生房间，VoxLink 的打洞方案会和陶瓦并行运行。
+通常几秒内就能连上。实际速度和成功率取决于双方网络：同运营商的家用宽带基本都能连，校园网、企业网和手机热点就不一定了。直连打洞失败时，VoxLink 会自动尝试玩家中继或 TURN 中继兜底。第一次连接不稳的话，双方重启游戏刷新一下 NAT 端口通常会有帮助。打洞策略也还在持续优化。
 
-陶瓦由 [burningtnt](https://github.com/burningtnt/Terracotta) 开发，遵循 AGPL-3.0 协议，特此致谢！其二进制仅从官方 release 下载并做 SHA-256 校验。注意：陶瓦因为技术限制（沙箱），目前暂时无法在安卓设备上运行，后续可能会寻找一些方法（因为虚拟机限制，也无法直接读取启动器的陶瓦）。
+## 陶瓦联机
 
-> 通常数秒内即可建立直连，连接耗时与成功率受双方网络环境影响：同运营商家用宽带成功率极高，校园网、企业网、手机热点可能存在波动。直连遇到困难时，模组会自动尝试互助中继或 TURN 中继兜底。首次连接若遇波动，建议双方重启游戏刷新 NAT 端口。我们每个版本都在优化打洞策略，配合多重机制保障绝大多数环境下的连通率。
+从 **1.0.4** 开始，VoxLink 兼容 **陶瓦（Terracotta）**（非依赖，非必装）。可以在设置界面下载并启用。启用后能与其他支持陶瓦的工具互通；进入 VoxLink 原生房间时，两套打洞方案会并行运行。
 
-## 后备与中继
+陶瓦由 [burningtnt](https://github.com/burningtnt/Terracotta) 开发，遵循 AGPL-3.0 协议。其二进制从官方 Release 下载并做 SHA-256 校验。受沙箱限制，陶瓦目前无法在安卓设备上运行；在 VoxLink 里也无法直接读取启动器自带的陶瓦。
 
-**VoxLink 1.0.0+ 可用**
+## 直连失败时
 
-当直连打洞失败时，VoxLink 不会放弃。还有三招：
+- **逆向打洞**：一方 NAT 不适合正向打洞时，由另一方反向发起连接请求。
+- **玩家中继**：双方确实无法直连时（比如都是对称 NAT），VoxLink 会从大厅当前在线的公开房间玩家中挑选网络条件合适的一位作为中继节点，由该玩家的客户端转发流量。流量不经过服务器，中继玩家基本无感知。
+- **TURN 中继**：打洞一直不成功时，改由公网中继服务器转发。**1.2.0** 起会自动切换到 TURN。走中继期间，后台会继续尝试 P2P，成功后平滑切回；1.2.3 起后台重试时间为 6 分钟，更早的 1.2.x 版本为 10 分钟。
 
-- **逆向打洞** — 如果一方的 NAT 不利于正向打洞，另一方向反向发起连接请求绕过去。
-- **玩家中继** — 如果双方就是直连不了（比如都是对称 NAT），VoxLink 会从当前在线的公开房间玩家中找一个网络条件合适的玩家做中继节点。流量经过对方客户端转发，**绝不经过服务器**。中继玩家本身几乎无感知。
-- **TURN 中继** — **1.1.3** 加入。打洞 20 秒后会出现"使用中继"按钮，点击后由拥有公网的服务器中继。**1.2.0 起**全自动切换中继，无需手动点击。使用中继后 P2P 打洞会在后台继续运行 10 分钟，成功则平滑切回。服务器资源有限 — 有闲置公网服务器的话，欢迎捐赠~
+中继可以在设置中随时关闭。关闭后既不为别人中继，也无法使用别人的中继。
 
-中继可以在设置中随时关闭。关了就不为别人中继，但也用不了别人的中继。挺公平的对吧。
-
-感谢 XIOPNM 在 700+ 次测试中，参与异地测试 300+ 次。
+感谢 **XIOPNM** 在 700+ 次测试中参与异地测试 300+ 次。
 
 ## 获取房主模组
 
-**1.1.2** 加入。加入房间时，VoxLink 会拉取房主的模组清单，可选下载缺失的模组 — 下载后需手动重启游戏。1.1.9 及以前的版本检测与下载均使用 Modrinth API，**1.2.0+ 接入 CurseForge**。
+**1.1.2** 加入。加入房间时，VoxLink 可以拉取房主的模组清单，并下载你缺失的模组。下载完成后需要手动重启 Minecraft。
 
-本功能仅校验待下载模组的前置依赖完整性，可识别本地模组与房主模组的版本差异，但无法检测模组间的兼容性冲突及崩溃风险。若要加入装有客户端强制模组的陌生人房间，建议使用仅安装 VoxLink、Fabric API 的纯净客户端进入，避免游戏异常崩溃。可在"简单配置"页面关闭此功能。
+1.1.9 及以前，模组查询和下载都走 Modrinth；**1.2.0+** 接入了 CurseForge。**1.2.3+** 如果遇到模组下载过慢，或在两个平台都找不到，经你同意后，会通过中继服务器直接从房主的 mods 文件夹拉取。
 
-## 房间
+这个功能会校验依赖是否完整，也能识别本地模组和房主模组之间的版本差异，但无法检测模组冲突和崩溃风险。加入陌生人强制要求客户端模组的房间时，用只装了 VoxLink 和 Fabric API 的纯净客户端会更稳妥。功能可在“简单配置”页面关闭。
 
-房间没有人数上限，离线玩家也能用。大厅开放时，房间名和自定义标签会经 AI 审核后才展示。广东到江西延迟约 **15-20ms**（仅供参考，具体取决于双方网络）。
+## 房间与大厅
 
-创建房间时可以选择公开，会出现在大厅列表中。大厅 **不暴露玩家真实 IP**，全程 P2P 直连。支持标签分类方便查找。网页端和客户端均可显示房间列表，网页端可复制房间码加入，客户端可直接加入。
+房间没有人数上限，离线玩家也能进入。公开显示的房间名和自定义标签会经过 AI 审核。测试时广东到江西的延迟约 15–20 ms，实际延迟取决于双方网络。
+
+创建房间时选择公开，房间就会出现在大厅中并按标签分类。大厅不会暴露玩家 IP。网页端和游戏内都能浏览房间列表：网页端可以复制房间码，游戏内可以直接加入。
+
+**1.2.0** 起，大厅也会显示 **Happy Link** 的互通房间。在 VoxLink 里可以直接加入 Happy Link 玩家的房间，反过来也一样。Happy Link 还为 VoxLink 提供了 TURN 中继服务器。
 
 ## 兼容性
 
-兼容 Simple Voice Chat（直接可用！）、ViaFabric（及 ViaVersion 全家桶），也兼容了古人穿越。
+兼容 Simple Voice Chat 和 ViaFabric（以及 ViaVersion 全家桶）。
 
-现已支持 **Forge、NeoForge 和 Fabric 1.20+** — 1.20 以上所有版本，后续会兼容更多版本。模组本身是多语言的，选你的语言：English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español、Русский、Português (Brasil)、العربية、文言文。
+支持 **Forge、NeoForge 和 Fabric**，覆盖 Minecraft **1.20 及以上**版本。模组内置 12 种语言：English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español、Русский、Português (Brasil)、العربية、文言文。
 
 ## 独立应用端
 
-另有独立的 VoxLink 应用端，**无视版本**直接联机，甚至可以给其他游戏联机。支持 Linux、Windows、macOS，下载请看上方链接。（如果你是开发者，VoxLink 还提供了 CLI 版本的应用端，欢迎使用。）
+另外还有一个独立的 VoxLink 应用端，无视游戏版本，甚至能给其他游戏联机。支持 Windows、Linux、macOS 和安卓，不需要安装模组。下载和源码见上方链接。开发者还可以使用 CLI 版本。
 
-## 遇到 BUG 怎么办
+## 遇到 Bug 怎么办
 
-去 `https://github.com/AUGUHDAR/VoxLink/issues`，带上双方的日志：
+到 GitHub 提交 Issue：https://github.com/AUGUHDAR/VoxLink/issues
+
+请附上房主和加入者双方的日志：
 
 ```
-.minecraft/versions/你的版本名/logs/latest.log
+.minecraft/versions/版本名/logs/latest.log
 ```
 
-**1.1.0+** 版本会自动将日志上传至服务器，可在设置中关闭，开启后可为 VoxLink 提供日志参考，提高后期的打洞成功率。VoxLink 不会上传或暴露你的隐私信息。也可以在游戏内直接反馈 — **1.1.7** 起增加了游戏内反馈功能。
+**1.1.0** 起日志会自动上传，用来改进打洞成功率，可在设置中关闭。VoxLink 不会上传或暴露隐私信息。**1.1.7** 起游戏内也加了反馈入口。
 
-也请说明你们的网络环境 — 家用宽带？校园网？手机热点？没有日志我只能猜你们那边发生了什么。
+反馈时请说明双方网络类型（家用宽带、校园网、手机热点等），会更容易定位问题。
 
 ## 技术原理
 
-**1.0.9+** 会在打洞前探测网络环境以及 NAT 类型，采用最优的打洞方式（**UDP 打洞 + STUN**），打洞策略参考 EasyTier，连接建立后使用自研 **可靠 UDP 传输** 承载 Minecraft 流量。信令服务器仅在握手阶段交换地址，游戏数据 100% P2P 直连，不经过服务器。纯 Java 实现，无 native 依赖，支持 Windows / Linux / macOS / Android。部分代码由 AI 辅助生成。
+打洞前，VoxLink 会先探测本地网络环境和 NAT 类型，再选择对应的打洞策略。策略部分参考了 EasyTier。连接建立后，Minecraft 流量通过 VoxLink 自研的可靠 UDP 传输承载。
+
+信令服务器只在连接阶段交换双方地址，游戏数据全程 P2P 直连，不经过服务器。模组为纯 Java 实现，没有原生依赖，支持 Windows、Linux、macOS 和 Android。部分代码由 AI 辅助生成。
 
 官网：`https://link.voxdev.top/`
 
 ## 服务器地址迁移
 
-> **注意：自 2026 年 11 月 11 日起，低于 1.2.1 的版本将无法直接使用。** 请打开 config 文件夹内的 voxlink.json，将 serverUrl 字段从 `https://p2p.wuhui.icu` 改为 `https://link.voxdev.top`；或升级至 1.2.1 及以上版本，方可继续使用。1.2.1+ 已结束 Beta。
+> **自 2026 年 11 月 11 日起，低于 1.2.1 的版本将无法连接。** 请升级到 **1.2.1 或更高版本**，或打开 `config/voxlink.json`，将 `serverUrl` 从 `https://p2p.wuhui.icu` 改为 `https://link.voxdev.top`。1.2.1 及以上版本已结束 Beta。
