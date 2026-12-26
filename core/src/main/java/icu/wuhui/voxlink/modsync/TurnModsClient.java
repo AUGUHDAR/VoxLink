@@ -39,11 +39,8 @@ public final class TurnModsClient {
    private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(60);
    /** 探测/下载超时。HEAD 探测 2.5s 足够（节点同机房），过长会拖慢取消响应。 */
    private static final Duration PROBE_TIMEOUT = Duration.ofMillis(2500);
-   private static final Duration DOWNLOAD_TIMEOUT = Duration.ofSeconds(90);
    /** 节点可用性缓存时长：避免每条模组都重新探活。 */
    private static final long NODE_TTL_MS = 120000L;
-   /** 单次建房最多上传条数（防一次性灌爆节点）。 */
-   private static final int MAX_UPLOADS_PER_SESSION = 20;
 
    private static volatile HttpClient http;
    private static final Map<String, Long> NODE_DEAD_UNTIL = new ConcurrentHashMap<>();
@@ -320,56 +317,6 @@ public final class TurnModsClient {
       return null;
    }
 
-   /**
-    * 批量上传房主的"MR/CF 查不到"的小众模组。
-    * 只上传 ≤5MB 的 jar；单次会话限 {@link #MAX_UPLOADS_PER_SESSION} 条。
-    * 全程异步语义由调用方保证（本方法阻塞）。
-    *
-    * @return 成功可用条数
-    */
-   public static int uploadUnknownMods(String baseUrl, String room, List<Path> jars, Map<Path, String> sha1ByJar) {
-      if (baseUrl == null || jars == null || jars.isEmpty()) {
-         return 0;
-      }
-
-      int ok = 0;
-      int attempted = 0;
-      for (Path jar : jars) {
-         if (attempted >= MAX_UPLOADS_PER_SESSION) {
-            ModSyncLog.info("turn upload capped at {} entries", MAX_UPLOADS_PER_SESSION);
-            break;
-         }
-
-         String sha1 = sha1ByJar == null ? null : sha1ByJar.get(jar);
-         if (sha1 == null || sha1.isEmpty()) {
-            sha1 = sha1Of(jar);
-         }
-
-         if (sha1 == null || sha1.isEmpty()) {
-            continue;
-         }
-
-         try {
-            if (Files.size(jar) > MAX_FILE_BYTES) {
-               continue;
-            }
-         } catch (IOException e) {
-            continue;
-         }
-
-         attempted++;
-         if (upload(baseUrl, room, jar, sha1)) {
-            ok++;
-         }
-      }
-
-      if (attempted > 0) {
-         ModSyncLog.info("turn upload done: {}/{} available on node", ok, attempted);
-      }
-
-      return ok;
-   }
-
    // ---------- 房客下载 ----------
 
    /**
@@ -446,23 +393,6 @@ public final class TurnModsClient {
 
          return false;
       }
-   }
-
-   /**
-    * 直接从节点下载（供下载器把 TURN 当作普通源使用时的备用入口）。
-    * 正常路径由 {@link ModSegmentDownloader} 统一处理，此方法仅用于诊断与测试。
-    */
-   public static byte[] fetchBytes(String url) throws IOException, InterruptedException {
-      HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-         .timeout(DOWNLOAD_TIMEOUT)
-         .GET()
-         .build();
-      HttpResponse<byte[]> resp = client().send(req, HttpResponse.BodyHandlers.ofByteArray());
-      if (resp.statusCode() / 100 != 2) {
-         throw new IOException("turn download HTTP " + resp.statusCode());
-      }
-
-      return resp.body();
    }
 
    // ---------- 工具 ----------

@@ -11,7 +11,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,27 +82,6 @@ public final class ModSyncHashCache {
          // 文件正在变化/被占用：不写缓存，交由调用方按缺失处理
          return null;
       }
-   }
-
-   /**
-    * 批量取 sha1（一次遍历，命中率高时几乎零 IO）。
-    *
-    * @return 有序 map：path → sha1（读取失败的条目缺席）
-    */
-   public static Map<Path, String> sha1All(List<Path> files) {
-      Map<Path, String> out = new LinkedHashMap<>();
-      if (files == null) {
-         return out;
-      }
-
-      for (Path f : files) {
-         String s = sha1(f);
-         if (s != null && !s.isEmpty()) {
-            out.put(f, s);
-         }
-      }
-
-      return out;
    }
 
    /** 缓存键：绝对路径归一化（Windows 大小写不敏感）。 */

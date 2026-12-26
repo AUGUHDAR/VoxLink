@@ -1,18 +1,13 @@
 package icu.wuhui.voxlink.modsync;
 
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.room.RoomInfo;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -21,13 +16,11 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 房主侧：解析本地 mods → Modrinth 批量反查 → 构建两档清单（必装闭包 / 全部可识别）
- * 缓存到本地磁盘（按 mods 状态哈希键，跨房间复用）；不再建房即上报。
+ * 房主侧：解析本地 mods → jar 元数据闭包定必装档 → Modrinth 补下载信息
+ * 两档清单（必装闭包 / 全部可识别）按 mods 状态哈希缓存到本地磁盘。
  * 房客按需经信号 mods_request 请求时，从本地缓存应答（缓存未命中则现场构建）。
- * 全程异步、失败静默降级（房间照常可用）。
  */
 public final class ModSyncManifestService {
    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -41,9 +34,8 @@ public final class ModSyncManifestService {
       t.setDaemon(true);
       return t;
    });
-   private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
-   /** 依赖闭包最大深度（防脏元数据成环/超深；visited 已防环，此为双保险）。 */
-   private static final int MAX_DEP_DEPTH = 8;
+   /** 缓存代际：算法变更即 bump，旧磁盘缓存自动作废重建。 */
+   private static final int MANIFEST_GEN = 2;
    /** unknownMods 清单上限（信令单条消息 48KB 上限，1024 个 jar 文件名可能撑爆）。 */
    private static final int UNKNOWN_MODS_CAP = 192;
    /** scope 取值：仅必装闭包 / 房主全部 MR 可识别模组。 */
@@ -189,7 +181,7 @@ public final class ModSyncManifestService {
          ModSyncLog.warn("incomplete manifest (partial Modrinth failure), skip caching, rebuild on next request");
          return built;
       }
-      
+
       cachedStateHash = stateHash;
       cachedManifests = built;
       writeDiskCache(stateHash, built);
@@ -227,6 +219,9 @@ public final class ModSyncManifestService {
             ? root.get("stateHash").getAsString() : "")) {
             return null;
          }
+         if (!root.has("gen") || !root.get("gen").isJsonPrimitive() || root.get("gen").getAsInt() != MANIFEST_GEN) {
+            return null;
+         }
          if (root.has("required") && root.get("required").isJsonObject()
             && root.has("all") && root.get("all").isJsonObject()) {
             // 历史坏缓存防御：两档 mods 全空=当年 MR 不可达时落盘的残废清单（jarCount 守卫
@@ -236,7 +231,7 @@ public final class ModSyncManifestService {
                ModSyncLog.warn("disk cache has empty mods (legacy zero-hit?), discard and rebuild");
                return null;
             }
-            
+
             return root;
          }
          return null;
@@ -265,15 +260,16 @@ public final class ModSyncManifestService {
 
    /**
     * 一次扫描构建两档清单：
-    *   required = 以"客户端必装"为根、沿 required 依赖走闭包（1.1.2 起的语义，已修
-    *              元数据查询漏掉自有 mod project_id 导致根集恒空的缺陷）；
+    *   required = jar 元数据闭包（非纯 client/server 端为根 + depends 传递闭包）；
     *   all      = 房主全部 MR 可识别模组（server-only 除外），不区分 client_side。
+    * MR API 只负责补下载地址/图标/版本名，不再参与必装集合判定。
     */
    private static JsonObject buildBothManifests(String stateHash) throws Exception {
       long start = System.currentTimeMillis();
       JsonObject required = emptyManifest();
       JsonObject all = emptyManifest();
       JsonObject out = new JsonObject();
+      out.addProperty("gen", MANIFEST_GEN);
       out.add("required", required);
       out.add("all", all);
 
@@ -283,8 +279,7 @@ public final class ModSyncManifestService {
          return out;
       }
 
-      // 1) 本地 jar 的 sha1 → MR 版本对象（识别哪些本地文件在 Modrinth 上）
-      //    哈希走 size+mtime 快照缓存，二次构建几乎零 IO。
+      // 1) 本地 jar sha1（走 size+mtime 快照缓存，二次构建几乎零 IO）
       Map<String, String> sha1ToJarName = new LinkedHashMap<>();
       Map<String, Path> sha1ToJarPath = new LinkedHashMap<>();
       List<String> sha1List = new ArrayList<>();
@@ -302,6 +297,7 @@ public final class ModSyncManifestService {
          return out;
       }
 
+      // 2) Modrinth sha1 反查：只做下载信息富化；失败块只损失下载地址
       Map<String, JsonObject> versionsBySha1;
       boolean lookupComplete;
       {
@@ -309,47 +305,12 @@ public final class ModSyncManifestService {
          versionsBySha1 = lookup.versions;
          lookupComplete = lookup.complete();
          if (!lookupComplete) {
-            // 部分块失败：这些 jar 会误落 unknownMods，清单不可缓存（否则整局复用残缺清单）
             ModSyncLog.warn("version lookup incomplete ({} failed chunks), manifest will not be cached", lookup.failedChunks);
          }
       }
 
-      // 2) 未知模组：MR 上查不到的一律进名单。带 sha1/size，房客才能拼出节点直传地址
-      //    GET /mods/{sha1}（旧版只传文件名，直传链路一直是断的）。
-      //    同时读 jar 内元数据带上 modId/name：房客检索时先用真名搜，比按文件名瞎猜快得多
-      //    （PCL/HMCL 同款做法）。
-      JsonArray unknownMods = new JsonArray();
-      for (Map.Entry<String, String> e : sha1ToJarName.entrySet()) {
-         if (versionsBySha1.containsKey(e.getKey())) {
-            continue;
-         }
-
-         JsonObject u = new JsonObject();
-         u.addProperty("fileName", e.getValue());
-         u.addProperty("sha1", e.getKey());
-         long size = 0L;
-         Path jar = sha1ToJarPath.get(e.getKey());
-         if (jar != null) {
-            try {
-               size = Files.size(jar);
-            } catch (Exception ignored) {
-            }
-         }
-
-         u.addProperty("size", size);
-         ModJarMeta.Meta meta = jar != null ? ModJarMeta.read(jar) : new ModJarMeta.Meta();
-         String title = !meta.name.isEmpty() ? meta.name : ModSyncEntry.guessTitleFromFileName(e.getValue());
-         u.addProperty("title", title);
-         if (!meta.modId.isEmpty()) {
-            u.addProperty("modId", meta.modId);
-         }
-
-         unknownMods.add(u);
-      }
-
-      // project_id → 版本对象（同项目多文件取首个）
+      // 3) project_id → 版本对象（同项目多文件取首个）→ 项目元数据
       Map<String, JsonObject> versionByProject = new LinkedHashMap<>();
-      Set<String> depRefs = new LinkedHashSet<>();
       for (JsonObject v : versionsBySha1.values()) {
          String pid = str(v, "project_id");
          if (pid.isEmpty()) {
@@ -357,60 +318,60 @@ public final class ModSyncManifestService {
          }
 
          versionByProject.putIfAbsent(pid, v);
-         collectRequiredDepIds(v, depRefs);
       }
 
-      // 3) 项目元数据一次批量查全：自有 mod + 被引用的前置。
-      //    修复记录：1.1.2 二轮曾只查 depRefs，自有 mod 元数据缺失 → 根集 fail-open
-      //    全排除 → 必装清单恒为 0（生产日志 "0 required entries" 实锤）。
-      Set<String> projectIds = new LinkedHashSet<>(versionByProject.keySet());
-      projectIds.addAll(depRefs);
-      Map<String, JsonObject> projects = ModrinthClient.projectsByIds(projectIds);
+      Map<String, JsonObject> projects = ModrinthClient.projectsByIds(new LinkedHashSet<>(versionByProject.keySet()));
 
-      // 4) required 根集（依赖感知）：client_required 但"同时是其他房主 mod 的 required
-      //    依赖"的库类不作根——它们是否必装由 BFS 按需决定。
-      Set<String> depIdsOfHostMods = new HashSet<>();
-      for (JsonObject v : versionsBySha1.values()) {
-         depIdsOfHostMods.addAll(requiredDepIds(v));
+      // 4) 必装集合：jar 内元数据优先（environment 非 server 即入根），
+      //    jar 没写环境（Forge/NeoForge TOML、无元数据）才回退 MR client_side
+      //    （required/未知入根，optional/unsupported 不进）；再沿 jar 内 depends 走本地传递闭包
+      Map<String, ModJarMeta.Meta> metasBySha1 = new LinkedHashMap<>();
+      for (Map.Entry<String, Path> e : sha1ToJarPath.entrySet()) {
+         metasBySha1.put(e.getKey(), ModJarMeta.read(e.getValue()));
       }
+      Map<String, String> clientSideBySha1 = new java.util.HashMap<>();
+      Map<String, String> slugBySha1 = new java.util.HashMap<>();
+      for (Map.Entry<String, JsonObject> e : versionsBySha1.entrySet()) {
+         String pid = str(e.getValue(), "project_id");
+         String cs = str(projects.get(pid), "client_side");
+         if (!cs.isEmpty()) {
+            clientSideBySha1.put(e.getKey(), cs);
+         }
 
-      Deque<String> queue = new ArrayDeque<>();
-      for (Map.Entry<String, JsonObject> e : versionByProject.entrySet()) {
-         if (!depIdsOfHostMods.contains(e.getKey()) && isClientRequiredRoot(projects.get(e.getKey()), e.getKey())) {
-            queue.add(e.getKey());
+         String slug = str(projects.get(pid), "slug");
+         if (!slug.isEmpty()) {
+            slugBySha1.put(e.getKey(), slug);
          }
       }
+      Set<String> requiredSha1s = ModJarGraph.requiredClosure(metasBySha1, clientSideBySha1, ModSyncEnv.LOADER, slugBySha1);
 
-      // 5) BFS 必需前置闭包（visited 按 project_id 去重；前置必然也在房主 mods 内）
-      Map<String, Boolean> visited = new HashMap<>();
-      List<JsonObject> selectedVersions = new ArrayList<>();
-      int depth = 0;
-      while (!queue.isEmpty() && depth <= MAX_DEP_DEPTH * versionByProject.size()) {
-         String pid = queue.poll();
-         depth++;
-         if (pid == null || visited.putIfAbsent(pid, Boolean.TRUE) != null) {
+      // 5) 未知模组（MR 查不到）：带 sha1/size/modId；required 档只带闭包内的
+      JsonArray unknownAll = new JsonArray();
+      JsonArray unknownRequired = new JsonArray();
+      for (Map.Entry<String, String> e : sha1ToJarName.entrySet()) {
+         if (versionsBySha1.containsKey(e.getKey())) {
             continue;
          }
 
-         JsonObject meta = projects.get(pid);
-         if (ModrinthClient.isServerOnly(meta)) {
-            continue;
-         }
-
-         JsonObject version = versionByProject.get(pid);
-         if (version != null) {
-            selectedVersions.add(version);
-            for (String dep : requiredDepIds(version)) {
-               if (!visited.containsKey(dep)) {
-                  queue.add(dep);
-               }
-            }
+         JsonObject u = unknownEntry(e.getKey(), e.getValue(), sha1ToJarPath.get(e.getKey()), metasBySha1.get(e.getKey()));
+         unknownAll.add(u);
+         if (requiredSha1s.contains(e.getKey())) {
+            unknownRequired.add(u);
          }
       }
 
-      // 6) 组装：required=闭包结果；all=全部可识别（server-only 除外）
+      // 6) 组装：required=元数据闭包；all=全部可识别（server-only 除外）
       int requiredCount = 0;
-      for (JsonObject version : selectedVersions) {
+      for (Map.Entry<String, String> e : sha1ToJarName.entrySet()) {
+         if (!requiredSha1s.contains(e.getKey())) {
+            continue;
+         }
+
+         JsonObject version = versionsBySha1.get(e.getKey());
+         if (version == null) {
+            continue;
+         }
+
          String pid = str(version, "project_id");
          ModSyncEntry entry = ModSyncEntry.fromVersion(version, projects.get(pid));
          if (entry.downloadUrl.isEmpty()) {
@@ -437,30 +398,17 @@ public final class ModSyncManifestService {
          allCount++;
       }
 
-      // 保护清单大小：unknownMods 只用于提示，截断到 64 条
-      JsonArray trimmedUnknown = unknownMods;
-      if (unknownMods.size() > UNKNOWN_MODS_CAP) {
-         trimmedUnknown = new JsonArray();
-         for (int i = 0; i < UNKNOWN_MODS_CAP; i++) {
-            trimmedUnknown.add(unknownMods.get(i));
-         }
-      }
-      required.add("unknownMods", trimmedUnknown);
-      all.add("unknownMods", trimmedUnknown);
+      JsonArray trimmedAll = capUnknown(unknownAll);
+      JsonArray trimmedRequired = capUnknown(unknownRequired);
+      required.add("unknownMods", trimmedRequired);
+      all.add("unknownMods", trimmedAll);
       out.addProperty("jarCount", jars.size());
 
       ModSyncLog.info(
-         "manifests ready: {} jars, required={} all={} unknown={} state={} {}ms",
-         new Object[]{jars.size(), requiredCount, allCount, unknownMods.size(), stateHash.substring(0, 8), System.currentTimeMillis() - start}
+         "manifests ready: {} jars, required={} all={} unknown={} requiredUnknown={} state={} {}ms",
+         new Object[]{jars.size(), requiredCount, allCount, trimmedAll.size(), trimmedRequired.size(), stateHash.substring(0, 8), System.currentTimeMillis() - start}
       );
 
-      // 4) 小众模组上 TURN：只上传 MR/CF 都查不到、且 ≤5MB 的 jar。
-      //    能找到的一律走镜像/官方 CDN，绝不占用节点带宽（用户明确要求）。
-      //    必须异步：EXECUTOR 是单线程，上传 20 个 5MB 最坏要十几分钟，
-      //    同步跑会把房客的 mods_request 全部饿死。
-      final Map<String, Path> uploadMap = sha1ToJarPath;
-      final Map<String, JsonObject> uploadVersions = versionsBySha1;
-      TURN_UPLOAD.execute(() -> uploadUnknownToTurn(uploadMap, uploadVersions));
       // 不完整标记：ensureCache 据此拒绝落盘，下次请求现场重建
       if (!lookupComplete) {
          out.addProperty("incomplete", true);
@@ -468,57 +416,43 @@ public final class ModSyncManifestService {
       return out;
    }
 
-   /**
-    * 把 MR 查不到的本地 jar 上传到 TURN 节点，供房客直接取。
-    * 失败全程静默（节点没开模组服务/网络不通都不影响建房）。
-    * 节点地址取自 /relay/list，与打洞共用同一批节点；信令零参与。
-    */
-   private static void uploadUnknownToTurn(Map<String, Path> sha1ToJarPath, Map<String, JsonObject> versionsBySha1) {
-      try {
-         List<Path> unknownJars = new ArrayList<>();
-         Map<Path, String> sha1ByJar = new java.util.HashMap<>();
-         for (Map.Entry<String, Path> e : sha1ToJarPath.entrySet()) {
-            if (versionsBySha1.containsKey(e.getKey())) {
-               continue;
-            }
-
-            Path jar = e.getValue();
-            try {
-               long size = Files.size(jar);
-               if (!TurnModsClient.worthUploading(size)) {
-                  continue;
-               }
-            } catch (Exception ignored) {
-               continue;
-            }
-
-            unknownJars.add(jar);
-            sha1ByJar.put(jar, e.getKey());
+   private static JsonObject unknownEntry(String sha1, String fileName, Path jar, ModJarMeta.Meta meta) {
+      JsonObject u = new JsonObject();
+      u.addProperty("fileName", fileName);
+      u.addProperty("sha1", sha1);
+      long size = 0L;
+      if (jar != null) {
+         try {
+            size = Files.size(jar);
+         } catch (Exception ignored) {
          }
-
-         if (unknownJars.isEmpty()) {
-            return;
-         }
-
-         RoomInfo room = VoxLinkMod.getRoomManager() != null ? VoxLinkMod.getRoomManager().getCurrentRoom() : null;
-         String code = room != null && room.getCode() != null ? room.getCode() : "";
-         if (code.isEmpty()) {
-            return;
-         }
-
-         String base = resolveTurnBase();
-         if (base == null) {
-            ModSyncLog.info("turn mods unavailable, skip {} unknown jars", unknownJars.size());
-            return;
-         }
-
-         int ok = TurnModsClient.uploadUnknownMods(base, code, unknownJars, sha1ByJar);
-         if (ok > 0) {
-            ModSyncLog.info("turn mods ready: {}/{} unknown jars on node", ok, unknownJars.size());
-         }
-      } catch (Throwable t) {
-         ModSyncLog.warn("turn mods upload skipped: {}", t.toString());
       }
+
+      u.addProperty("size", size);
+      if (meta == null) {
+         meta = new ModJarMeta.Meta();
+      }
+
+      String title = !meta.name.isEmpty() ? meta.name : ModSyncEntry.guessTitleFromFileName(fileName);
+      u.addProperty("title", title);
+      if (!meta.modId.isEmpty()) {
+         u.addProperty("modId", meta.modId);
+      }
+
+      return u;
+   }
+
+   private static JsonArray capUnknown(JsonArray in) {
+      if (in.size() <= UNKNOWN_MODS_CAP) {
+         return in;
+      }
+
+      JsonArray out = new JsonArray();
+      for (int i = 0; i < UNKNOWN_MODS_CAP; i++) {
+         out.add(in.get(i));
+      }
+
+      return out;
    }
 
    /** 从 /relay/list 取一个可用节点基地址（带 2 分钟死节点缓存）。 */
@@ -542,49 +476,6 @@ public final class ModSyncManifestService {
       } catch (Throwable t) {
          return null;
       }
-   }
-
-   private static void collectRequiredDepIds(JsonObject version, Set<String> out) {
-      for (String dep : requiredDepIds(version)) {
-         out.add(dep);
-      }
-   }
-
-   /** version.dependencies 中 dependency_type=="required" 的 project_id 列表。 */
-   private static List<String> requiredDepIds(JsonObject version) {
-      List<String> out = new ArrayList<>();
-      if (version == null || !version.has("dependencies") || !version.get("dependencies").isJsonArray()) {
-         return out;
-      }
-
-      for (JsonElement el : version.getAsJsonArray("dependencies")) {
-         if (!el.isJsonObject()) {
-            continue;
-         }
-
-         JsonObject d = el.getAsJsonObject();
-         String type = str(d, "dependency_type");
-         String pid = str(d, "project_id");
-         if ("required".equalsIgnoreCase(type) && !pid.isEmpty()) {
-            out.add(pid);
-         }
-      }
-
-      return out;
-   }
-
-   /**
-    * 根集判定：optional/unsupported → 否；元数据缺失按"fail-open"判否——
-    * 元数据查询失败的 mod 不作必装根（查询现已包含自有 ids，缺失属 MR 异常）。
-    */
-   private static boolean isClientRequiredRoot(JsonObject project, String projectId) {
-      if (project == null) {
-         ModSyncLog.warn("isClientRequiredRoot: project meta missing for {} (fail-open, not a root)", projectId);
-         return false;
-      }
-
-      String cs = str(project, "client_side");
-      return !"optional".equalsIgnoreCase(cs) && !"unsupported".equalsIgnoreCase(cs);
    }
 
    private static String str(JsonObject o, String key) {

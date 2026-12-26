@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "Probando relevo TURN...",
   "voxlink.logui.success": "¡Conexion exitosa!",
   "voxlink.logui.peer_left": "El otro jugador se fue",
+  "voxlink.connection.maybe_not_mc": "No se pudo unir: puede que no sea una sala de Minecraft (o el puerto/versión del anfitrión no coincide)",
   "voxlink.connection.all_failed": "Conexión fallida :(",
   "voxlink.logui.lan": "Intentando conexion directa P2P (LAN / IPv6 / UDP)...",
   "voxlink.logui.reverse": "Intentando perforacion inversa...",

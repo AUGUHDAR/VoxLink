@@ -91,6 +91,7 @@ public final class TurnCarrier {
          data.addProperty("relayPort", session.relayAddr.getPort());
          data.addProperty("clientId", state.roomInfo.getClientId());
          data.addProperty("punchAuth", ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_PUNCH_AUTH_V1));
+         data.addProperty("residentBridge", ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RESIDENT_BRIDGE_V1));
          return sc
             .sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), false, "turn_alloc", data, "host")
             .thenApply(r -> Boolean.TRUE);
@@ -196,6 +197,13 @@ public final class TurnCarrier {
           transport.allowAuthDowngradeForInterop();
           // TURN载具补接ICE重启回调
           transport.setOnIceRestartRequested(cm::triggerIceRestart);
+
+          // residentBridgeV1：guest 在 turn_alloc 显式声明才开 mux（旧版 guest 无此字段 → 保持明文流）；
+          // 与 guest 侧按 hostCapabilities 判定成对生效，会话边界 chan0 EOF 才能承载。
+          if (ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RESIDENT_BRIDGE_V1)
+             && data.has("residentBridge") && !data.get("residentBridge").isJsonNull() && data.get("residentBridge").getAsBoolean()) {
+             transport.enableMux();
+          }
 
           cm.turnTransport = transport;
           transport.start();
@@ -312,6 +320,12 @@ public final class TurnCarrier {
          transport.allowAuthDowngradeForInterop();
          // TURN载具补接ICE重启回调
          transport.setOnIceRestartRequested(cm::triggerIceRestart);
+
+         // residentBridgeV1：与自研 TURN 分支同口径，guest turn_alloc 显式声明才开 mux
+         if (ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RESIDENT_BRIDGE_V1)
+            && data.has("residentBridge") && !data.get("residentBridge").isJsonNull() && data.get("residentBridge").getAsBoolean()) {
+            transport.enableMux();
+         }
 
          cm.turnTransport = transport;
          transport.start();
@@ -433,81 +447,7 @@ public final class TurnCarrier {
       // 黄金期复用前台打洞系统
       GoldenPunch.start(cm, state);
    }
-
-   /** 退役的弱后台打洞（单 socket / 只打主映射 / 5s 超时 / 每 30s 一次）; 保留仅供回退。 */
-   static void startTurnBgMonitorLegacy(ConnectionManager cm, RoomManager.RoomState state) {
-      if (cm.turnBgMonitorTask != null || cm.turnP2pGivenUp) {
-         return;
-      }
-
-      cm.turnBgDeadlineMs = System.currentTimeMillis() + 600_000L;
-      cm.turnSwitchRollbacks.set(0);
-      // 2s 早打: 可取消且校验会话身份
-      final long earlyEpoch = cm.turnSessionEpoch.get();
-      final ReliableUdpTransport earlyTransport = cm.turnTransport;
-      cm.turnEarlyPunchTask = cm.scheduler.schedule(() -> {
-         try {
-            if (cm.turnSessionEpoch.get() != earlyEpoch) {
-               return;
-            }
-            if (cm.roomManager.currentRoom.get() != state) {
-               return;
-            }
-            if (!cm.turnSwitchedToP2p && cm.turnTransport != null
-               && cm.turnTransport == earlyTransport && cm.turnTransport.isConnected()) {
-               attemptBgDirectPunch(cm, state);
-            }
-         } catch (Exception e) {
-            VoxLinkMod.LOGGER.debug("[Turn] early bg punch error: {}", e.getMessage());
-         }
-      }, 2L, TimeUnit.SECONDS);
-      cm.turnBgMonitorTask = cm.scheduler.scheduleAtFixedRate(() -> {
-         try {
-            if (cm.turnSwitchedToP2p) {
-               cancelTurnBgMonitor(cm);
-               return;
-            }
-
-            if (System.currentTimeMillis() > cm.turnBgDeadlineMs) {
-               VoxLinkMod.LOGGER.info("[Turn] 10min bg P2P window exhausted, give up until rejoin");
-               cm.turnP2pGivenUp = true;
-               cancelTurnBgMonitor(cm);
-               return;
-            }
-
-            ReliableUdpTransport t = cm.turnTransport;
-            if (t == null || !t.isConnected()) {
-               // TURN 意外死亡（60s 静默熔断等）：自动 teardown（热备转正+程序化重连），不再等 MC 层超时
-               cancelTurnBgMonitor(cm);
-               teardownTurn(cm, state, null);
-               return;
-            }
-
-            int tick = cm.turnBgTicks.incrementAndGet();
-            // 玩家中继热备相位：60s 一次（奇数 tick），与 30s 直连打洞错开
-            // 热备探测门: TURN 数据面活着才值得做玩家中继热备(会话已死时空转打洞+刷日志, 实测30s一次)
-            boolean turnCarrying = cm.turnTransport != null && cm.turnTransport.isConnected();
-            if (tick % 2 == 1 && turnCarrying && cm.turnHotstandbyTransport == null) {
-               attemptBgPlayerRelay(cm, state);
-            }
-
-            attemptBgDirectPunch(cm, state);
-         } catch (Exception e) {
-            VoxLinkMod.LOGGER.debug("[Turn] bg monitor tick error: {}", e.getMessage());
-         }
-      }, 30L, 30L, TimeUnit.SECONDS);
-   }
    static void cancelTurnBgMonitor(ConnectionManager cm) {
-      ScheduledFuture<?> f = cm.turnBgMonitorTask;
-      if (f != null) {
-         f.cancel(false);
-         cm.turnBgMonitorTask = null;
-      }
-      ScheduledFuture<?> early = cm.turnEarlyPunchTask;
-      if (early != null) {
-         early.cancel(false);
-         cm.turnEarlyPunchTask = null;
-      }
       // 拆除时黄金期必须同停
       GoldenPunch.cancel(cm);
    }
@@ -520,84 +460,19 @@ public final class TurnCarrier {
          .exceptionally(e -> null);
       VoxLinkMod.LOGGER.info("[Turn] bg player-relay standby probe requested");
    }
-   static void attemptBgDirectPunch(ConnectionManager cm, RoomManager.RoomState state) {
-      boolean isHost = state.roomInfo.isHost();
-      String myIp = state.roomInfo.getMyMappedIp();
-      int myPort = state.roomInfo.getMyMappedPort();
-      String peerIp = isHost ? null : state.roomInfo.getHostMappedIp();
-      int peerPort = isHost ? 0 : state.roomInfo.getHostMappedPort();
-      if (!isHost && (peerIp == null || peerPort <= 0)) {
-         return;
-      }
-
-      if (!isHost && myIp != null && myPort > 0) {
-         JsonObject data = new JsonObject();
-         data.addProperty("ip", myIp);
-         data.addProperty("port", myPort);
-         cm.signalingClient
-            .sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), false, "turn_bg_punch", data, "host")
-            .exceptionally(e -> null);
-      }
-
-      if (isHost) {
-         // host 端等 guest 的 turn_bg_punch 信号带来 guest 地址后由 handleTurnBgPunch 发起 punch；
-         // host 主动侧第一轮无 guest 地址可用（join 请求映射散在上下文中），依赖 guest 周期信号驱动。
-         return;
-      }
-
-      startBgDirectPuncher(cm, state, peerIp, peerPort);
-   }
-   static void startBgDirectPuncher(ConnectionManager cm, RoomManager.RoomState state, String ip, int port) {
-      UdpHolePuncher puncher = new UdpHolePuncher();
-      cm.applyPunchTemplate(puncher);
-
-      try {
-         puncher.createSocket();
-      } catch (Exception e) {
-         return;
-      }
-
-      puncher
-         .punch(ip, port)
-         .orTimeout(5L, TimeUnit.SECONDS)
-         .thenAccept(result -> {
-            if (result.isSuccess()) {
-               onBgDirectPath(cm, state, result.getSuccessSocket(), new InetSocketAddress(ip, port));
-            } else {
-               puncher.close();
-            }
-         })
-         .exceptionally(e -> {
-            puncher.close();
-            return null;
-         });
-   }
    static void handleTurnBgPunch(ConnectionManager cm, String from, JsonObject data) {
       RoomManager.RoomState state = cm.roomManager.currentRoom.get();
       if (state == null || state == RoomManager.PENDING || !state.roomInfo.isHost()) {
          return;
       }
-
-      // 旧守卫依赖 turnBgMonitorTask（只在已退役的 legacy 监视器里赋值，恒 null），
-      // 会让本方法对一切输入静默返回 → 房主收不到 turn_bg_punch、黄金期房主侧打洞永不发生。
-      // 黄金期由前台周期驱动，必须放行。
-      if (!cm.goldenPunchActive && (cm.turnBgMonitorTask == null || cm.turnP2pGivenUp || cm.turnSwitchedToP2p)) {
+      if (!cm.goldenPunchActive) {
          return;
       }
-
       String ip = data.has("ip") ? data.get("ip").getAsString() : null;
       int port = data.has("port") ? data.get("port").getAsInt() : 0;
       if (ip != null && port > 0) {
-         // 黄金期目标由前台周期决定
-         if (cm.goldenPunchActive) {
-            VoxLinkMod.LOGGER.debug("[GoldenPunch] turn_bg_punch ignored (foreground cycle owns targets)");
-         } else {
-            startBgDirectPuncher(cm, state, ip, port);
-         }
+         VoxLinkMod.LOGGER.debug("[GoldenPunch] turn_bg_punch ignored (foreground cycle owns targets)");
       }
-   }
-   static void onBgDirectPath(ConnectionManager cm, RoomManager.RoomState state, DatagramSocket socket, InetSocketAddress addr) {
-      onBgDirectPathVia(cm, state, cm.turnTransport, socket, addr, "TURN");
    }
 
    /**
@@ -1081,8 +956,6 @@ public final class TurnCarrier {
 
          cm.turnInProgress = false;
          cm.turnPeerId = null;
-         // 会话终结即复位"本周期放弃 P2P 升级"标记（"退出重进重置"的实际落点）
-         cm.turnP2pGivenUp = false;
          cm.turnSwitchedToP2p = false;
          // 漏复位会让下一会话的后台 P2P 升级 CAS 恒失败, 直连升级永久失效(审计 P1-4)
          cm.turnBgPunchWon.set(false);
@@ -1331,6 +1204,10 @@ public final class TurnCarrier {
       }
 
       cm.turnInProgress = false;
+      // residentBridgeV1：房主能力声明 → TURN 承载进 mux（与 host 侧按 turn_alloc 声明开门成对生效）
+      if (ProtocolNegotiator.hostSupportsResidentBridge(state.roomInfo)) {
+         transport.enableMux();
+      }
       transport.start();
       cm.activeUdpTransports.put("turn_host", transport);
       // 置已连接信号标志：TURN 建立前遗留的 in-flight 打洞回调若迟到成功，
@@ -1387,6 +1264,10 @@ public final class TurnCarrier {
          if (cm.stdTurnSession != session) {
             return;
          }
+         if (cm.connectionWon.get() && !cm.isTurnActive()) {
+            teardownTurn(cm, state, null);
+            return;
+         }
 
          cm.turnInProgress = false;
          UdpPath.Codec codec = new StdTurnClient.StdTurnPathCodec(StdTurnClient.CHANNEL_BASE);
@@ -1403,6 +1284,10 @@ public final class TurnCarrier {
          transport.allowAuthDowngradeForInterop();
          // TURN载具补接ICE重启回调
          transport.setOnIceRestartRequested(cm::triggerIceRestart);
+         // residentBridgeV1：房主能力声明 → 标准 TURN 承载同样进 mux（对齐自研 TURN guest）
+         if (ProtocolNegotiator.hostSupportsResidentBridge(state.roomInfo)) {
+            transport.enableMux();
+         }
 
          cm.turnTransport = transport;
          transport.start();

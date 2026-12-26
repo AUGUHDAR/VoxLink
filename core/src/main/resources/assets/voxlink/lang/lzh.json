@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "正試 TURN 中繼…",
   "voxlink.logui.success": "連接既成！",
   "voxlink.logui.peer_left": "彼已離矣",
+  "voxlink.connection.maybe_not_mc": "入室未成，此或非 Minecraft 之室（或主機端口／版本不符）",
   "voxlink.connection.all_failed": "連接失敗，嗚呼",
   "voxlink.logui.lan": "並試P2P直連（區網、IPv6、UDP打洞）…",
   "voxlink.logui.reverse": "正試逆向打洞…",

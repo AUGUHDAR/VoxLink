@@ -103,7 +103,10 @@ public final class LogUploadManager
       connectedAtMs = 0L;
       lastTransportActivityMs = 0L;
       VoxLinkMod.LOGGER.info("[LogUpload] armed code={} role={}", activeCode, role);
-      reportStatus();
+      // 房主建房后已见证可直接报；房客等 joinRoom 成功后再报，避免提前打 /log/status 被拒
+      if (isHost) {
+         reportStatus();
+      }
       if (uploadFuture != null) {
          uploadFuture.cancel(false);
       }

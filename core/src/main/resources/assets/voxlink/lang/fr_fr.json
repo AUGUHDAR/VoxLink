@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "Essai du relais TURN...",
   "voxlink.logui.success": "Connexion reussie !",
   "voxlink.logui.peer_left": "L'autre joueur est parti",
+  "voxlink.connection.maybe_not_mc": "Échec de la connexion — il s'agit peut-être d'une salle non Minecraft (ou le port/la version de l'hôte ne correspond pas)",
   "voxlink.connection.all_failed": "Échec de connexion :(",
   "voxlink.logui.lan": "Essai de connexion directe P2P (LAN / IPv6 / UDP)...",
   "voxlink.logui.reverse": "Essai de perage inverse...",

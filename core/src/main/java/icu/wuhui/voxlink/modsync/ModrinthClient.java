@@ -14,7 +14,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,11 +66,6 @@ public final class ModrinthClient {
       }
 
       return c;
-   }
-
-   /** sha1 → version JSON；MR 不认识的哈希在返回 map 中缺席。分块并发。 */
-   public static Map<String, JsonObject> versionsFromSha1(List<String> sha1List) throws IOException, InterruptedException {
-      return versionsFromSha1Detailed(sha1List).versions;
    }
 
    /** 带失败块数：>0 表示结果不完整，调用方据此拒绝落缓存（否则部分失败清单被永久复用）。 */
@@ -490,17 +484,6 @@ public final class ModrinthClient {
       }
 
       return first;
-   }
-
-   public static Set<String> distinctProjectIds(List<JsonObject> versions) {
-      LinkedHashSet<String> ids = new LinkedHashSet<>();
-      for (JsonObject v : versions) {
-         if (v.has("project_id") && !v.get("project_id").isJsonNull()) {
-            ids.add(v.get("project_id").getAsString());
-         }
-      }
-
-      return ids;
    }
 
    private static String escape(String s) {

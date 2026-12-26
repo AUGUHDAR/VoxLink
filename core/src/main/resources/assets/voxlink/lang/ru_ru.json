@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "Пробуем TURN-ретрансляцию...",
   "voxlink.logui.success": "Подключение успешно!",
   "voxlink.logui.peer_left": "Собеседник вышел",
+  "voxlink.connection.maybe_not_mc": "Не удалось подключиться — возможно, это не комната Minecraft (или порт/версия хоста не совпадают)",
   "voxlink.connection.all_failed": "Ошибка подключения :(",
   "voxlink.logui.lan": "Пробуем прямое P2P-подключение (LAN / IPv6 / UDP)...",
   "voxlink.logui.reverse": "Пробуем обратный пробой NAT...",

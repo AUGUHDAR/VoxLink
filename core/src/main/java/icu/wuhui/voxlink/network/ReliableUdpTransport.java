@@ -350,13 +350,46 @@ public class ReliableUdpTransport implements AutoCloseable {
    }
 
    /**
-    * 载具跨会话复用：主流读侧消费一次 EOF 后复位对应标记。
+    * 载具跨会话复用：chan0 的 EOF 边界按到达顺序报告一次 -1，读侧不会被永久关死；
+    * 哨兵之后的字节属于下一条 MC 会话，照常可读。
     * 只服务常驻桥场景（一条载具跨多条 MC 连接），默认关闭，其它路径语义不变。
     */
    private volatile boolean reusableMainStream = false;
 
    public void enableReusableMainStream() {
       this.reusableMainStream = true;
+   }
+
+   /**
+    * 一段"主流读会话"的可中断令牌：常驻桥跨 MC 会话复用一条载具时，
+    * 会话收尾用它把还阻塞在 udpIn.read() 里的读线程叫醒（返回 -1，不关闭传输）。
+    * 令牌只作用于传入它的那一次 read 循环，不会误伤下一条会话的读。
+    */
+   public static final class MainReadSession {
+      private volatile boolean aborted = false;
+
+      public boolean isAborted() {
+         return this.aborted;
+      }
+
+      public void abort() {
+         this.aborted = true;
+      }
+   }
+
+   /** 带会话令牌的主流读（常驻桥专用）：令牌 abort 后阻塞中的读立即返回 -1；令牌为空退化为普通读。 */
+   public int readMainStream(byte[] b, int off, int len, MainReadSession session) throws IOException {
+      return this.inputStream.readWithAbort(b, off, len, session);
+   }
+
+   /** 中断某段会话里阻塞中的主流读：仅置令牌并唤醒 recvLock，不关闭传输、不影响下一段会话。 */
+   public void abortMainRead(MainReadSession session) {
+      if (session != null) {
+         session.abort();
+      }
+      synchronized (this.recvLock) {
+         this.recvLock.notifyAll();
+      }
    }
 
    public ReliableUdpTransport(DatagramSocket socket, InetSocketAddress remoteAddress) {
@@ -1808,6 +1841,7 @@ public class ReliableUdpTransport implements AutoCloseable {
    }
 
    private class UdpInputStream extends InputStream {
+      private static final byte[] EOF_SENTINEL = new byte[0];
       private final ConcurrentLinkedQueue<byte[]> chunks = new ConcurrentLinkedQueue<>();
       private byte[] currentChunk = null;
       private int currentPos = 0;
@@ -1817,15 +1851,14 @@ public class ReliableUdpTransport implements AutoCloseable {
          this.chunks.offer(data);
       }
 
+      /**
+       * 对端结束本次会话：入队一个空块哨兵而不是直接置 eof。
+       * 边界必须和字节同序——排在哨兵之前的字节先被读完，读侧随后才拿到 -1；
+       * 复用模式（常驻桥）下 -1 之后读侧继续消费哨兵之后属于下一条会话的字节；
+       * 非复用模式消费过哨兵后 eof 置位，之后的读永远 -1（历史语义）。
+       */
       void markEof() {
-         this.eof = true;
-      }
-
-      /** 复用模式下消费一次 EOF 即复位，等下一段会话。 */
-      void consumeEofIfReusable() {
-         if (ReliableUdpTransport.this.reusableMainStream) {
-            this.eof = false;
-         }
+         this.chunks.offer(EOF_SENTINEL);
       }
 
       @Override
@@ -1837,21 +1870,34 @@ public class ReliableUdpTransport implements AutoCloseable {
 
       @Override
       public int read(byte[] b, int off, int len) throws IOException {
+         return this.readWithAbort(b, off, len, null);
+      }
+
+      int readWithAbort(byte[] b, int off, int len, MainReadSession session) throws IOException {
          if (len == 0) {
             return 0;
          }
 
          synchronized (ReliableUdpTransport.this.recvLock) {
             while (this.currentChunk == null || this.currentPos >= this.currentChunk.length) {
+               if (session != null && session.isAborted()) {
+                  return -1;
+               }
                this.currentChunk = this.chunks.poll();
                this.currentPos = 0;
+               if (this.currentChunk == EOF_SENTINEL || (this.currentChunk != null && this.currentChunk.length == 0)) {
+                  this.currentChunk = null;
+                  if (!ReliableUdpTransport.this.reusableMainStream) {
+                     this.eof = true;
+                  }
+                  return -1;
+               }
                if (this.currentChunk != null) {
                   if (ReliableUdpTransport.this.bufferedChunks > 0) {
                      ReliableUdpTransport.this.bufferedChunks--;
                   }
                } else {
                   if ((!ReliableUdpTransport.this.running && this.chunks.isEmpty()) || this.eof) {
-                     this.consumeEofIfReusable();
                      return -1;
                   }
 
@@ -1862,6 +1908,9 @@ public class ReliableUdpTransport implements AutoCloseable {
                      throw new IOException("Interrupted");
                   }
                }
+            }
+            if (session != null && session.isAborted()) {
+               return -1;
             }
 
             int avail = this.currentChunk.length - this.currentPos;

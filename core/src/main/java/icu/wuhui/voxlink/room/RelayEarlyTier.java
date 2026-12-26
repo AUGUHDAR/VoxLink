@@ -7,7 +7,6 @@ public final class RelayEarlyTier {
    public static final long RELAY_EARLY_MIN_PUNCH_MS = 1500L;
    public static final long RELAY_COVERAGE_WAIT_MS = 3000L;
    public static final long RELAY_COVERAGE_FALLBACK_MS = 6000L;
-   public static final long RELAY_TRICKLE_MAX_WAIT_MS = HostTricklePlan.TRICKLE_MAX_WAIT_MS;
    public static final int RELAY_COVERAGE_MIN_SENT = 64;
 
    private RelayEarlyTier() {

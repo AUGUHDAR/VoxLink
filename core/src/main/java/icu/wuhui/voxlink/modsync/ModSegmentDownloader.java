@@ -62,15 +62,11 @@ public final class ModSegmentDownloader {
    /** 断点缓存版本号：策略变更时递增，旧缓存自动作废。 */
    private static final int CACHE_VERSION = 1;
 
-   /** 等待响应头的最长时间（上限；实际按源的平均连接耗时自适应）。 */
-   private static final long HEADER_TIMEOUT_MS = 15000L;
    /** 自适应超时下限与上限（PCL 同款：按该源平均连接耗时 × (1+失败次数)）。 */
    private static final long HEADER_TIMEOUT_MIN_MS = 15000L;
    private static final long HEADER_TIMEOUT_MAX_MS = 30000L;
    /** 单次请求的整体超时。 */
    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(120);
-   /** 无数据判死的静默期。 */
-   private static final long IDLE_TIMEOUT_MS = 15000L;
    /** 有备用源时，首包迟迟不来就提前切源。 */
    private static final long ALT_HEADER_MS = 2500L;
    /** 慢速检测窗口与阈值。 */

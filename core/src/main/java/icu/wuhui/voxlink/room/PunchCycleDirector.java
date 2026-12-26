@@ -122,6 +122,8 @@ public final class PunchCycleDirector {
 
    ) {
 
+      cm.punchGeneration.incrementAndGet();
+
       if (!cm.connectionWon.get()) {
          cm.connectionCycleActive.set(true);
       }
@@ -169,6 +171,8 @@ public final class PunchCycleDirector {
                cm.declareZeroRecvFinalFailure(state);
 
             } else if (cm.shouldContinuousRetry(state)) {
+
+                  cm.punchGeneration.incrementAndGet();
 
                   int round = cm.continuousRetryRound.incrementAndGet();
 
@@ -957,6 +961,8 @@ public final class PunchCycleDirector {
          }
 
       } else {
+
+         cm.punchGeneration.incrementAndGet();
 
          for (Entry<String, UdpHolePuncher> entry : cm.activeHolePunchers.entrySet()) {
 

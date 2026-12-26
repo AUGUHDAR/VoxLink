@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "جارٍ تجربة مرحل TURN...",
   "voxlink.logui.success": "تم الاتصال بنجاح!",
   "voxlink.logui.peer_left": "غادر اللاعب الآخر",
+  "voxlink.connection.maybe_not_mc": "فشل الانضمام — قد لا تكون هذه غرفة Minecraft (أو أن منفذ/إصدار المضيف غير متطابق)",
   "voxlink.connection.all_failed": "فشل الاتصال :(",
   "voxlink.logui.lan": "جارٍ محاولة الاتصال المباشر P2P (LAN / IPv6 / UDP)...",
   "voxlink.logui.reverse": "جارٍ محاولة ثقب الاتصال العكسي...",

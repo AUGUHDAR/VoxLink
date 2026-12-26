@@ -1931,6 +1931,8 @@ public final class RelayOrchestrator {
             // 显式声明本端 punchAuthV1 能力: host 侧 TURN 建链时据此直接派生密钥,
             // 不再依赖 host 本地 peer 表(join_request 被 defer 时表项可能缺失/陈旧)
             data.addProperty("punchAuth", ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_PUNCH_AUTH_V1));
+            // 显式声明 residentBridgeV1：host 据此对 TURN 载具开 mux（本端按 hostCapabilities 对称开门）
+            data.addProperty("residentBridge", ProtocolNegotiator.selfSupports(ProtocolNegotiator.CAP_RESIDENT_BRIDGE_V1));
             return sc
                .sendSignal(state.roomInfo.getCode(), state.roomInfo.getToken(), false, "turn_alloc", data, "host")
                .thenApply(r -> session);

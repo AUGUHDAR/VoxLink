@@ -324,7 +324,7 @@ public final class UdpPunchEngine {
       } else {
 
          // 优先复用开房时预收集并保活的 socket: 映射已采好, 省掉 3s 的 8 STUN
-         hostPuncher = cm.takePrecollectedSocket();
+         hostPuncher = HostPortPrecollect.leaseHostPuncher(cm);
 
       }
 
@@ -1003,6 +1003,19 @@ public final class UdpPunchEngine {
 
 
             if (hostMappedIp != null && !hostMappedIp.isEmpty() && hostMappedPort > 0) {
+               String filteredHostMapped = cm.filterAddressFamilyCandidate(hostMappedIp, hostMappedPort, "holepunch_offer:hostMapped");
+               if (filteredHostMapped == null) {
+                  VoxLinkMod.LOGGER.warn("[handleHolePunchOffer] 忽略不可达 IPv6 hostMapped 候选 {}:{}，本端无全局IPv6", hostMappedIp, hostMappedPort);
+                  hostMappedIp = null;
+                  hostMappedPort = 0;
+               } else {
+                  hostMappedIp = filteredHostMapped;
+               }
+            }
+
+
+
+            if (hostMappedIp != null && !hostMappedIp.isEmpty() && hostMappedPort > 0) {
 
                state.roomInfo.setHostMappedAddress(hostMappedIp, hostMappedPort);
 
@@ -1447,7 +1460,14 @@ public final class UdpPunchEngine {
 
 
 
-         if (hostMappedIp != null && (hostMappedPort > 0 || !hostMappedPorts.isEmpty())) {
+         if (hostMappedIp != null && !hostMappedIp.isEmpty() && (hostMappedPort > 0 || !hostMappedPorts.isEmpty())) {
+
+            String filteredHostMapped = cm.filterAddressFamilyCandidate(hostMappedIp, Math.max(hostMappedPort, 1), "holepunch_mapped:hostMapped");
+            if (filteredHostMapped == null) {
+               VoxLinkMod.LOGGER.warn("[handleHolepunchMapped] 忽略不可达 IPv6 hostMapped 候选 {}:{}，本端无全局IPv6", hostMappedIp, hostMappedPort);
+               return;
+            }
+            hostMappedIp = filteredHostMapped;
 
             if (hostMappedPorts.isEmpty()) {
 
@@ -3413,6 +3433,17 @@ public final class UdpPunchEngine {
 
 
 
+      if (hostMappedIp != null && !hostMappedIp.isEmpty() && hostMappedPort > 0) {
+         String filteredHostMapped = cm.filterAddressFamilyCandidate(hostMappedIp, hostMappedPort, "punch_info:hostMapped");
+         if (filteredHostMapped == null) {
+            VoxLinkMod.LOGGER.warn("[handleJoinerPunchInfo] 忽略不可达 IPv6 hostMapped 候选 {}:{}，本端无全局IPv6", hostMappedIp, hostMappedPort);
+            return;
+         }
+         hostMappedIp = filteredHostMapped;
+      }
+
+
+
       if (hostMappedIp != null && hostMappedPort > 0) {
 
          VoxLinkMod.LOGGER.info("[RoomManager] Host mapped address in punch_info: {}:{}", hostMappedIp, hostMappedPort);
@@ -4134,6 +4165,19 @@ public final class UdpPunchEngine {
 
                hostMappedPort = data.get("hostMappedPort").getAsInt();
 
+            }
+
+
+
+            if (hostMappedIp != null && !hostMappedIp.isEmpty() && hostMappedPort > 0) {
+               String filteredHostMapped = cm.filterAddressFamilyCandidate(hostMappedIp, hostMappedPort, "reverse_punch_info:hostMapped");
+               if (filteredHostMapped == null) {
+                  VoxLinkMod.LOGGER.warn("[ReversePunch] 忽略不可达 IPv6 hostMapped 候选 {}:{}，本端无全局IPv6", hostMappedIp, hostMappedPort);
+                  hostMappedIp = null;
+                  hostMappedPort = 0;
+               } else {
+                  hostMappedIp = filteredHostMapped;
+               }
             }
 
 

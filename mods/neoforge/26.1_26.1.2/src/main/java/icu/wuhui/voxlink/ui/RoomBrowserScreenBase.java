@@ -488,7 +488,9 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
                         JsonObject r = e.getAsJsonObject();
                         String code = r.has("code") ? r.get("code").getAsString() : "";
                         String roomClientType = r.has("clientType") ? r.get("clientType").getAsString() : "mod";
-                        if (!code.isEmpty() && "mod".equals(roomClientType)) {
+                        String roomGameVersion = r.has("gameVersion") ? r.get("gameVersion").getAsString().trim() : "";
+                        boolean appGameRoom = "app".equals(roomClientType) && !roomGameVersion.isEmpty();
+                        if (!code.isEmpty() && ("mod".equals(roomClientType) || appGameRoom)) {
                            fresh.add(new RoomBrowserScreenBase.RoomEntry(code,
                               r.has("name") ? r.get("name").getAsString() : Component.translatable("voxlink.unknown").getString(),
                               r.has("category") ? r.get("category").getAsString() : "other",
@@ -500,7 +502,7 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
                               r.has("protocolVersion") ? r.get("protocolVersion").getAsInt() : 0,
                               r.has("gameVersion") ? r.get("gameVersion").getAsString() : "",
                               r.has("source") ? r.get("source").getAsString() : "",
-                              r.has("modVersion") ? r.get("modVersion").getAsString() : ""));
+                              r.has("modVersion") ? r.get("modVersion").getAsString() : "", roomClientType));
                         }
                      }
                   }
@@ -593,7 +595,8 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
                                        String code = r.has("code") ? r.get("code").getAsString() : "";
                                        if (!existingCodes.contains(code)) {
                                           String roomClientType = r.has("clientType") ? r.get("clientType").getAsString() : "mod";
-                                          if ("mod".equals(roomClientType)) {
+                                          String roomGameVersion = r.has("gameVersion") ? r.get("gameVersion").getAsString().trim() : "";
+                                          if ("mod".equals(roomClientType) || ("app".equals(roomClientType) && !roomGameVersion.isEmpty())) {
                                              this.allRooms
                                                 .add(
                                                    new RoomBrowserScreenBase.RoomEntry(
@@ -608,7 +611,7 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
                                                       r.has("protocolVersion") ? r.get("protocolVersion").getAsInt() : 0,
                                                       r.has("gameVersion") ? r.get("gameVersion").getAsString() : "",
                                                       r.has("source") ? r.get("source").getAsString() : "",
-                                                      r.has("modVersion") ? r.get("modVersion").getAsString() : ""
+                                                      r.has("modVersion") ? r.get("modVersion").getAsString() : "", roomClientType
                                                    )
                                                 );
                                              existingCodes.add(code);
@@ -684,7 +687,7 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
    protected void joinSelected() {
       if (this.selectedIdx >= 0 && this.selectedIdx < this.displayedRooms.size()) {
          RoomBrowserScreenBase.RoomEntry room = this.displayedRooms.get(this.selectedIdx);
-         Minecraft.getInstance().setScreen(new AttemptingJoinScreen(this, room.code, null));
+         Minecraft.getInstance().setScreen(new AttemptingJoinScreen(this, room.code, null, false, "app".equals(room.clientType)));
       }
    }
 
@@ -1191,7 +1194,8 @@ public class RoomBrowserScreenBase extends VoxLinkScreenBase {
       int protocolVersion,
       String gameVersion,
       String source,
-      String modVersion
+      String modVersion,
+      String clientType
    ) {
    }
 

@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -58,6 +59,7 @@ public class P2PBridge {
    private static volatile ServerSocket hostServer;
    private static volatile ServerSocket joinerServer = null;
    private static volatile int joinerPort = -1;
+   private static volatile int lastJoinerPort = -1;
    private static volatile int hostPort = -1;
    private static final List<P2PBridge.BridgePair> activePairs = new CopyOnWriteArrayList<>();
    /**
@@ -944,22 +946,62 @@ public class P2PBridge {
    }
 
    public static synchronized int startUdpJoinerBridge(ReliableUdpTransport transport) {
+      boolean liveServer = running.get() && joinerServer != null && !joinerServer.isClosed() && joinerPort > 0;
+      if (liveServer) {
+         ReliableUdpTransport cur = joinerCarrier;
+         if (transport != null && (cur == null || cur == transport)) {
+            if (cur == transport && cur.isConnected()) {
+               return joinerPort;
+            }
+            if ((cur == null || !cur.isConnected()) && swapJoinerCarrier(transport, null)) {
+               LOGGER.info("[Bridge] joiner carrier hot-swapped on existing port {}", joinerPort);
+               return joinerPort;
+            }
+         }
+         if (cur != null && cur.isConnected()) {
+            LOGGER.info("[Bridge] joiner bridge already carrying on port {}, ignore extra carrier", joinerPort);
+            return joinerPort;
+         }
+      }
       cancelled.set(false);
       joinerBridgeConnected.set(false);
       joinerServedSessions.set(0);
       resetJoinerDownlink();
-      boolean hasActiveUdp = activeUdpTransports.stream().anyMatch(t -> t.isConnected());
-      if (running.get() && joinerPort > 0 && hasActiveUdp) {
-         return joinerPort;
-      }
 
       try {
          if (joinerServer != null && !joinerServer.isClosed()) {
             joinerServer.close();
          }
 
-         joinerServer = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+         // 重建时也优先沿用上一次的本地桥端口，避免重连/回退时地址漂移。
+         int preferred = lastJoinerPort > 0 ? lastJoinerPort : joinerPort;
+         ServerSocket bound = null;
+         if (preferred > 0) {
+            for (int attempt = 0; attempt < 20 && bound == null; attempt++) {
+               ServerSocket candidate = new ServerSocket();
+               try {
+                  candidate.setReuseAddress(true);
+                  candidate.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), preferred), 50);
+                  bound = candidate;
+               } catch (IOException bindError) {
+                  try {
+                     candidate.close();
+                  } catch (IOException ignored) {
+                  }
+                  if (attempt < 19) {
+                     try {
+                        Thread.sleep(10L);
+                     } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+         joinerServer = bound != null ? bound : new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
          joinerPort = joinerServer.getLocalPort();
+         lastJoinerPort = joinerPort;
          running.set(true);
          joinerSessionAlive = true;
          activeUdpTransports.add(transport);
@@ -1139,6 +1181,8 @@ public class P2PBridge {
          }
          activeUdpTransports.add(newTransport);
          joinerCarrier = newTransport;
+         // 换道后的新载具同样要跨会话复用（chan0 EOF 只报告一次边界，不永久关读）。
+         newTransport.enableReusableMainStream();
          newTransport.start();
          // 种子重放：泵仍处暂停态，新载具上字节序 = 旧载具已交付流 + 种子 + 泵后续写入
          if (seedJournal != null && seedJournal.length > 0) {
@@ -1225,8 +1269,18 @@ public class P2PBridge {
             joinerServedSessions.incrementAndGet();
             LOGGER.info("UDP: MC client connected to joiner bridge");
             ExecutorService exec = getOrCreateExecutor();
-            exec.submit(() -> bridgeCarrierToMcJoiner(mcClient));
-            bridgeMcToCarrierJoiner(mcClient);
+            // 每会话一个可中断读令牌：会话收尾时叫醒还阻塞在载具读上的下行泵，
+            // 等它退干净再 accept 下一条——不然旧下行泵会从同一载具把下一条会话的首包抢走。
+            ReliableUdpTransport.MainReadSession session = new ReliableUdpTransport.MainReadSession();
+            AtomicBoolean peerEndedSession = new AtomicBoolean(false);
+            Future<?> downlink = exec.submit(() -> bridgeCarrierToMcJoiner(mcClient, session, peerEndedSession));
+            bridgeMcToCarrierJoiner(mcClient, session, peerEndedSession);
+            abortJoinerMainRead(session);
+            awaitJoinerDownlink(downlink);
+            try {
+               mcClient.close();
+            } catch (IOException ignored) {
+            }
             // 本次会话结束：不动 stop、不注销登记，直接接下一条。
             LOGGER.info("[Bridge] MC 连接结束，本地桥保持常驻等待下一条连接");
             joinerBridgeConnected.set(false);
@@ -1253,7 +1307,7 @@ public class P2PBridge {
    }
 
    /** joiner 下行泵：中继/host → MC 客户端。旧载具 EOF/异常时若桥仍存活则等待换道（15s 上限），换载续搬。 */
-   private static void bridgeCarrierToMcJoiner(Socket mcSocket) {
+   private static void bridgeCarrierToMcJoiner(Socket mcSocket, ReliableUdpTransport.MainReadSession session, AtomicBoolean peerEndedSession) {
 
       try {
          java.io.OutputStream mcOut = mcSocket.getOutputStream();
@@ -1261,6 +1315,9 @@ public class P2PBridge {
          long carrierDeadSince = 0L;
 
          while (running.get() && !mcSocket.isClosed()) {
+            if (session.isAborted()) {
+               return;   // 本地 MC 先断（会话收尾叫停）：直接退出，不碰边界
+            }
             ReliableUdpTransport t = joinerCarrier;
             if (t == null) {
                try {
@@ -1274,17 +1331,22 @@ public class P2PBridge {
 
             int bytesRead;
             try {
-               bytesRead = t.getInputStream().read(buffer);
+               bytesRead = t.readMainStream(buffer, 0, buffer.length, session);
             } catch (IOException swapE) {
                bytesRead = -1;
             }
             if (bytesRead == -1) {
+               if (session.isAborted()) {
+                  return;
+               }
                if (t != joinerCarrier) {
                   carrierDeadSince = 0L;
                   continue;
                }
                // 对端结束本次会话（常驻桥语义）：载具仍活就只收尾本地连接，等下一段首包。
                if (t.isConnected() && running.get() && joinerSessionAlive) {
+                  // 已收到对端边界：本次会话由对端发起，上行收尾时不得回声边界（会误伤对端下一会话）
+                  peerEndedSession.set(true);
                   LOGGER.info("[Bridge] 对端结束本次会话，承载仍活，等待下一段首包");
                   return;
                }
@@ -1293,7 +1355,7 @@ public class P2PBridge {
                   carrierDeadSince = System.currentTimeMillis();
                }
                if (System.currentTimeMillis() - carrierDeadSince < 15_000L
-                  && running.get() && joinerSessionAlive) {
+                  && running.get() && joinerSessionAlive && !session.isAborted()) {
                   try {
                      Thread.sleep(100L);
                   } catch (InterruptedException e) {
@@ -1324,6 +1386,30 @@ public class P2PBridge {
       }
    }
 
+   /** 叫停还阻塞在载具读上的 joiner 下行泵：只置令牌并唤醒 recvLock，不关闭载具。 */
+   private static void abortJoinerMainRead(ReliableUdpTransport.MainReadSession session) {
+      if (session == null) {
+         return;
+      }
+      ReliableUdpTransport t = joinerCarrier;
+      if (t != null) {
+         t.abortMainRead(session);
+      } else {
+         session.abort();
+      }
+   }
+
+   private static void awaitJoinerDownlink(Future<?> downlink) {
+      if (downlink == null) {
+         return;
+      }
+      try {
+         downlink.get(3500L, TimeUnit.MILLISECONDS);
+      } catch (Exception ignored) {
+         downlink.cancel(true);
+      }
+   }
+
    /**
     * 通知对端"本次 MC 会话结束"而不动载具。
     * mux 下用 chan0 的 1 字节 EOF 当边界；未 mux（1.2.0 及更早对端）什么都不发、也不关传输
@@ -1341,7 +1427,7 @@ public class P2PBridge {
    }
 
    /** joiner 上行泵：MC 客户端 → 中继/host。写出口在热切锁内进行（暂停时 wait），热切换载续搬。 */
-   private static void bridgeMcToCarrierJoiner(Socket mcSocket) {
+   private static void bridgeMcToCarrierJoiner(Socket mcSocket, ReliableUdpTransport.MainReadSession session, AtomicBoolean peerEndedSession) {
 
       try {
          java.io.InputStream mcIn = mcSocket.getInputStream();
@@ -1352,8 +1438,11 @@ public class P2PBridge {
             int bytesRead = mcIn.read(buffer);
             if (bytesRead == -1) {
                // MC 断开只是"本次会话结束"，不是载具死亡：常驻桥要接下一条连接。
-               LOGGER.info("MC->UDP joiner pump end: MC closed");
-               endJoinerSessionBoundary();
+               // 若下行泵已先收到对端边界（peerEndedSession），本次会话由对端发起，绝不回声边界。
+               LOGGER.info("MC->UDP joiner pump end: MC closed (peerEnded={})", peerEndedSession.get());
+               if (!peerEndedSession.get()) {
+                  endJoinerSessionBoundary();
+               }
                return;
             }
             if (bytesRead <= 0) {
@@ -1414,9 +1503,12 @@ public class P2PBridge {
    public static synchronized void startUdpHostBridgeForClient(String clientId, ReliableUdpTransport transport, int mcPort, Runnable onClose) {
       cancelled.set(false);
       activeUdpTransports.add(transport);
+      // chan0 EOF 边界按序报告一次 -1 后载具仍可继续服务下一会话（常驻桥）
+      transport.enableReusableMainStream();
       transport.start();
       running.set(true);
-      // legacy 载体：整传输承载一条会话，桥死即关传输
+      // legacy 载体：整传输承载；mux 已开（双方支持 relayMuxV1 或 TURN 走 residentBridgeV1）时
+      // 可跨多条 MC 会话常驻；未开 mux 的旧对端维持"一会话一腿"。
       startHostBridgeCore(clientId, new HostBridgeCarrier() {
          @Override
          public InputStream input() {
@@ -1440,6 +1532,26 @@ public class P2PBridge {
                transport.close();
             } catch (Exception e) {
             }
+         }
+
+         @Override
+         public boolean reusable() {
+            return transport.isMuxEnabled();
+         }
+
+         @Override
+         public void endSession() {
+            transport.closeSubstream(0);
+         }
+
+         @Override
+         public int readMain(byte[] b, int off, int len, ReliableUdpTransport.MainReadSession session) throws IOException {
+            return transport.readMainStream(b, off, len, session);
+         }
+
+         @Override
+         public void abortMainRead(ReliableUdpTransport.MainReadSession session) {
+            transport.abortMainRead(session);
          }
       }, mcPort, onClose);
    }
@@ -1616,7 +1728,7 @@ public class P2PBridge {
       }
    }
 
-   /** host 侧桥载体：一条会话的来往流 + 存活判定 + 会话级收尾（不动承载它的传输全局生命）。 */
+   /** host 侧桥载体：一条 MC 会话的来往流 + 存活判定 + 会话级收尾（不动承载它的传输全局生命）。 */
    private interface HostBridgeCarrier {
       InputStream input();
 
@@ -1625,142 +1737,287 @@ public class P2PBridge {
       boolean alive();
 
       void shutdown();
+
+      /** 是否可跨多条 MC 会话复用（整传输 + 已 mux：会话边界 chan0 EOF 可表达）。 */
+      default boolean reusable() {
+         return false;
+      }
+
+      /** 给对端发"本次 MC 会话结束"边界（mux 下即 chan0 EOF）；一次性载体为空操作。 */
+      default void endSession() {
+      }
+
+      /** 开启一段新的主流读会话（常驻模式用它区分本会话的中断与下一会话）。 */
+      default ReliableUdpTransport.MainReadSession newReadSession() {
+         return new ReliableUdpTransport.MainReadSession();
+      }
+
+      /** 带会话令牌的主流读：令牌被 abort 后阻塞中的读返回 -1（不关闭载体）。 */
+      default int readMain(byte[] b, int off, int len, ReliableUdpTransport.MainReadSession session) throws IOException {
+         return this.input().read(b, off, len);
+      }
+
+      /** 中断指定会话中阻塞的主流读。 */
+      default void abortMainRead(ReliableUdpTransport.MainReadSession session) {
+      }
    }
 
    private static void startHostBridgeCore(String clientId, HostBridgeCarrier carrier, int mcPort, Runnable onClose) {
       cancelled.set(false);
       running.set(true);
-      getOrCreateExecutor()
-         .execute(
-            () -> {
-               Runnable onCloseFinal = onClose;
-               Socket mcSocket = null;
-               AtomicBoolean firstPacketArrived = new AtomicBoolean(false);
-               AtomicBoolean failureHandled = new AtomicBoolean(false);
+      getOrCreateExecutor().execute(() -> runHostBridge(clientId, carrier, mcPort, onClose));
+   }
 
-               try {
-                  InputStream udpIn = carrier.input();
-                  byte[] firstBuf = new byte[32768];
-                  Thread firstPacketWatchdog = new Thread(() -> {
-                     try {
-                        // 观察窗口 1：首包未到先不自行动作；
-                        // 若其他传输路径已活跃（TCP 直连桥对存在）或会话已在其他通道生效，
-                        // 说明竞争已被别的路径获胜，本桥已落选——不触发 ICE restart、不发错误广播
-                        Thread.sleep(FIRST_PACKET_WATCHDOG_MS);
-                        if (firstPacketArrived.get() || !carrier.alive() || !running.get()) {
-                           return;
-                        }
+   /**
+    * host 桥主循环（常驻化）：
+    * 一条载具可跨多条 MC 会话——每条会话 = 等首包 → 连本地 MC → 双向泵；
+    * 会话结束只收本地 MC 连接（并以 chan0 EOF 边界通报对端），载具保持常驻，回到等下一段首包。
+    * 只有载体真死 / 桥被停 / 非 mux 旧形态会话结束 才走 teardownCarrierHostBridge + onClose。
+    * （旧形态每条会话结束即 teardown+onClose：房主侧"一条腿只服务一条会话"，应用端列表 ping
+    *   把腿用掉后真正登录就永远进不去，且每次重连都要重建腿。）
+    */
+   private static void runHostBridge(String clientId, HostBridgeCarrier carrier, int mcPort, Runnable onClose) {
+      Runnable onCloseFinal = onClose;
+      Socket mcSocket = null;
+      AtomicBoolean firstPacketArrived = new AtomicBoolean(false);
+      AtomicBoolean failureHandled = new AtomicBoolean(false);
+      final boolean reusable = carrier.reusable();
 
-                        if (!activePairs.isEmpty()) {
-                           LOGGER.info(
-                              "[BridgeWatchdog] UDP host bridge for {} idle {}s, TCP direct path active ({} pair(s)), skip",
-                              new Object[]{clientId, FIRST_PACKET_WATCHDOG_MS / 1000, activePairs.size()}
-                           );
-                           return;
-                        }
+      try {
+         InputStream udpIn = carrier.input();
+         byte[] firstBuf = new byte[32768];
+         Thread firstPacketWatchdog = new Thread(() -> {
+            try {
+               // 观察窗口 1：首包未到先不自行动作；
+               // 若其他传输路径已活跃（TCP 直连桥对存在）或会话已在其他通道生效，
+               // 说明竞争已被别的路径获胜，本桥已落选——不触发 ICE restart、不发错误广播
+               Thread.sleep(FIRST_PACKET_WATCHDOG_MS);
+               if (firstPacketArrived.get() || !carrier.alive() || !running.get()) {
+                  return;
+               }
 
-                        if (ConnectionState.getCurrent() == ConnectionState.CONNECTED) {
-                           LOGGER.info("UDP host bridge for {} idle {}s, session active on other channel, skip ICE restart", clientId, FIRST_PACKET_WATCHDOG_MS / 1000);
-                           return;
-                        }
-
-                        // 不再直接触发 ICE restart：仅记录 WARN 并进入延长观察窗口
-                        LOGGER.warn(
-                           "UDP host bridge for {} first packet timeout ({}s), extended observation {}s before teardown",
-                           clientId, FIRST_PACKET_WATCHDOG_MS / 1000, FIRST_PACKET_WATCHDOG_MS / 1000
-                        );
-
-                        // 观察窗口 2：延长观察，期间收到任何对端数据或其他路径接管即撤销
-                        long extendedDeadlineMs = System.currentTimeMillis() + (long)FIRST_PACKET_WATCHDOG_MS;
-                        while (System.currentTimeMillis() < extendedDeadlineMs) {
-                           if (firstPacketArrived.get()) {
-                              LOGGER.info("[BridgeWatchdog] UDP host bridge for {} received traffic, extended observation revoked", clientId);
-                              return;
-                           }
-
-                           if (!carrier.alive() || !running.get()) {
-                              return;
-                           }
-
-                           if (!activePairs.isEmpty()) {
-                              LOGGER.info("[BridgeWatchdog] UDP host bridge for {} other path took over, extended observation revoked", clientId);
-                              return;
-                           }
-
-                           Thread.sleep((long)WATCHDOG_POLL_INTERVAL_MS);
-                        }
-
-                        // 连续两个窗口零流量且本桥仍是唯一路径时才走断开回调
-                        if (!firstPacketArrived.get() && carrier.alive() && running.get() && activePairs.isEmpty() && ConnectionState.getCurrent() != ConnectionState.CONNECTED) {
-                           LOGGER.warn(
-                              "[BridgeWatchdog] UDP host bridge for {} zero traffic for 2 consecutive windows ({}s each), closing bridge",
-                              clientId, FIRST_PACKET_WATCHDOG_MS / 1000
-                           );
-                           teardownCarrierHostBridge(carrier, null, failureHandled, onCloseFinal);
-                        } else {
-                           LOGGER.info("[BridgeWatchdog] UDP host bridge for {} extended observation finished, bridge kept", clientId);
-                        }
-                     } catch (InterruptedException var3) {
-                     }
-                  }, "VoxLink-BridgeWatchdog");
-                  firstPacketWatchdog.setDaemon(true);
-                  firstPacketWatchdog.start();
-                  int firstLen = udpIn.read(firstBuf);
-                  // 容错：建桥后短窗口内 read<=0（如本地服务器刚重启导致的瞬断）
-                  // 不立即判死，在宽限期内周期性重试读取；期间保持 P2P 传输存活
-                  if (firstLen <= 0) {
-                     LOGGER.warn(
-                        "UDP host bridge for {} stream closed before first packet (read={}), grace period {}ms before failing",
-                        new Object[]{clientId, firstLen, FIRST_PACKET_EOF_GRACE_MS}
-                     );
-                     long eofGraceDeadlineMs = System.currentTimeMillis() + (long)FIRST_PACKET_EOF_GRACE_MS;
-                     while (firstLen <= 0 && System.currentTimeMillis() < eofGraceDeadlineMs && running.get()) {
-                        Thread.sleep((long)MC_CONNECT_RETRY_INTERVAL_MS);
-                        if (carrier.alive()) {
-                           firstLen = udpIn.read(firstBuf);
-                        }
-                     }
-                  }
-
-                  firstPacketArrived.set(firstLen > 0);
-                  if (firstLen <= 0) {
-                     throw new IOException("UDP stream closed before first packet (read=" + firstLen + ")");
-                  }
-
-                  // 连接本地 MC 服务器改为有界重试窗口：host 停服重建/集成服重启期间保持桥接等待，
-                  // 不立即拆链、不给对端发 DISCONNECT；窗口内任一次成功即进入正常转发循环
-                  mcSocket = connectMcWithRetryWindow(clientId, mcPort);
-                  if (mcSocket == null) {
-                     throw new IOException("local MC server on port " + mcPort + " unreachable after retry window");
-                  }
-
-                  OutputStream mcOut = mcSocket.getOutputStream();
-                  mcOut.write(firstBuf, 0, firstLen);
-                  mcOut.flush();
+               if (!activePairs.isEmpty()) {
                   LOGGER.info(
-                     "UDP host bridge for {} connected to MC server on port {} (lazy, first packet {} bytes)", new Object[]{clientId, mcPort, firstLen}
+                     "[BridgeWatchdog] UDP host bridge for {} idle {}s, TCP direct path active ({} pair(s)), skip",
+                     new Object[]{clientId, FIRST_PACKET_WATCHDOG_MS / 1000, activePairs.size()}
                   );
-                  ExecutorService exec = getOrCreateExecutor();
-                  Socket mcSocketFinal = mcSocket;
-                  // H7: UDP->MC 与 MC->UDP 两个方向的 finally 都会执行 onClose,
-                  // 必须把 onClose 包成 CAS 守卫的一次性 Runnable, 避免双跑
-                  AtomicBoolean onCloseFired = new AtomicBoolean(false);
-                  Runnable onCloseOnce = onCloseFinal == null ? null : () -> {
-                     if (onCloseFired.compareAndSet(false, true)) {
-                        onCloseFinal.run();
-                     }
-                  };
-                  exec.submit(() -> bridgeCarrierToMc(carrier, mcSocketFinal, onCloseOnce));
-                  bridgeMcToCarrier(carrier, mcSocketFinal, onCloseOnce);
-               } catch (IOException e) {
-                  LOGGER.error("UDP host bridge for {} failed to connect to MC server: {}", clientId, e.getMessage());
-                  teardownCarrierHostBridge(carrier, mcSocket, failureHandled, onCloseFinal);
-               } catch (InterruptedException e) {
-                  Thread.currentThread().interrupt();
-                  teardownCarrierHostBridge(carrier, mcSocket, failureHandled, onCloseFinal);
+                  return;
+               }
+
+               if (ConnectionState.getCurrent() == ConnectionState.CONNECTED) {
+                  LOGGER.info("UDP host bridge for {} idle {}s, session active on other channel, skip ICE restart", clientId, FIRST_PACKET_WATCHDOG_MS / 1000);
+                  return;
+               }
+
+               // 不再直接触发 ICE restart：仅记录 WARN 并进入延长观察窗口
+               LOGGER.warn(
+                  "UDP host bridge for {} first packet timeout ({}s), extended observation {}s before teardown",
+                  clientId, FIRST_PACKET_WATCHDOG_MS / 1000, FIRST_PACKET_WATCHDOG_MS / 1000
+               );
+
+               // 观察窗口 2：延长观察，期间收到任何对端数据或其他路径接管即撤销
+               long extendedDeadlineMs = System.currentTimeMillis() + (long)FIRST_PACKET_WATCHDOG_MS;
+               while (System.currentTimeMillis() < extendedDeadlineMs) {
+                  if (firstPacketArrived.get()) {
+                     LOGGER.info("[BridgeWatchdog] UDP host bridge for {} received traffic, extended observation revoked", clientId);
+                     return;
+                  }
+
+                  if (!carrier.alive() || !running.get()) {
+                     return;
+                  }
+
+                  if (!activePairs.isEmpty()) {
+                     LOGGER.info("[BridgeWatchdog] UDP host bridge for {} other path took over, extended observation revoked", clientId);
+                     return;
+                  }
+
+                  Thread.sleep((long)WATCHDOG_POLL_INTERVAL_MS);
+               }
+
+               // 连续两个窗口零流量且本桥仍是唯一路径时才走断开回调
+               if (!firstPacketArrived.get() && carrier.alive() && running.get() && activePairs.isEmpty() && ConnectionState.getCurrent() != ConnectionState.CONNECTED) {
+                  LOGGER.warn(
+                     "[BridgeWatchdog] UDP host bridge for {} zero traffic for 2 consecutive windows ({}s each), closing bridge",
+                     clientId, FIRST_PACKET_WATCHDOG_MS / 1000
+                  );
+                  teardownCarrierHostBridge(carrier, null, failureHandled, onCloseFinal);
+               } else {
+                  LOGGER.info("[BridgeWatchdog] UDP host bridge for {} extended observation finished, bridge kept", clientId);
+               }
+            } catch (InterruptedException var3) {
+            }
+         }, "VoxLink-BridgeWatchdog");
+         firstPacketWatchdog.setDaemon(true);
+         firstPacketWatchdog.start();
+
+         boolean firstSession = true;
+         while (running.get() && carrier.alive() && !cancelled.get()) {
+            ReliableUdpTransport.MainReadSession session = reusable ? carrier.newReadSession() : null;
+            int firstLen = session != null
+               ? carrier.readMain(firstBuf, 0, firstBuf.length, session)
+               : udpIn.read(firstBuf);
+            // 容错（仅一次性旧形态）：建桥后短窗口内 read<=0（如本地服务器刚重启导致的瞬断）
+            // 不立即判死，在宽限期内周期性重试读取；期间保持 P2P 传输存活
+            if (firstLen <= 0 && firstSession && !reusable) {
+               LOGGER.warn(
+                  "UDP host bridge for {} stream closed before first packet (read={}), grace period {}ms before failing",
+                  new Object[]{clientId, firstLen, FIRST_PACKET_EOF_GRACE_MS}
+               );
+               long eofGraceDeadlineMs = System.currentTimeMillis() + (long)FIRST_PACKET_EOF_GRACE_MS;
+               while (firstLen <= 0 && System.currentTimeMillis() < eofGraceDeadlineMs && running.get()) {
+                  Thread.sleep((long)MC_CONNECT_RETRY_INTERVAL_MS);
+                  if (carrier.alive()) {
+                     firstLen = udpIn.read(firstBuf);
+                  }
                }
             }
-         );
+
+            if (firstLen > 0) {
+               firstPacketArrived.set(true);
+               firstSession = false;
+            } else if (reusable && firstLen == -1 && carrier.alive() && running.get()) {
+               // 两次会话之间收到的空会话边界（上一段残留哨兵）：不是故障，继续等下一段首包
+               continue;
+            } else {
+               throw new IOException("UDP stream closed before first packet (read=" + firstLen + ")");
+            }
+
+            // 连接本地 MC 服务器改为有界重试窗口：host 停服重建/集成服重启期间保持桥接等待，
+            // 不立即拆链、不给对端发 DISCONNECT；窗口内任一次成功即进入正常转发循环
+            mcSocket = connectMcWithRetryWindow(clientId, mcPort);
+            if (mcSocket == null) {
+               throw new IOException("local MC server on port " + mcPort + " unreachable after retry window");
+            }
+
+            OutputStream mcOut = mcSocket.getOutputStream();
+            mcOut.write(firstBuf, 0, firstLen);
+            mcOut.flush();
+            LOGGER.info(
+               "UDP host bridge for {} connected to MC server on port {} (lazy, first packet {} bytes, resident={})",
+               new Object[]{clientId, mcPort, firstLen, reusable}
+            );
+
+            // ---- 一次 MC 会话：本线程跑 载体→MC 下行；子线程跑 MC→载体 上行 ----
+            final Socket sessionSocket = mcSocket;
+            final AtomicBoolean localMcClosed = new AtomicBoolean(false);
+            Future<?> uplink = getOrCreateExecutor().submit(
+               () -> bridgeMcToCarrierSession(clientId, carrier, sessionSocket, reusable, session, localMcClosed)
+            );
+            boolean readEndedByEof = false;
+            try {
+               byte[] buffer = new byte[32768];
+               while (running.get() && carrier.alive() && !sessionSocket.isClosed()) {
+                  int n = session != null
+                     ? carrier.readMain(buffer, 0, buffer.length, session)
+                     : udpIn.read(buffer);
+                  if (n == -1) {
+                     readEndedByEof = true;
+                     break;
+                  }
+                  if (n <= 0) {
+                     continue;
+                  }
+                  mcOut.write(buffer, 0, n);
+                  mcOut.flush();
+               }
+               LOGGER.info(
+                  "UDP->MC exit: running={} conn={} mcClosed={} eof={} localMcClosed={}",
+                  new Object[]{running.get(), carrier.alive(), sessionSocket.isClosed(), readEndedByEof, localMcClosed.get()}
+               );
+            } catch (IOException e) {
+               if (running.get()) {
+                  LOGGER.info("UDP->MC bridge closed: {}", e.getMessage());
+               }
+            }
+
+            // 本次会话收尾的"第一人"由 CAS 裁决：
+            //  - 下行线程赢（downFirst=true）：载体侧先结束（对端发了 chan0 EOF 边界，或载体异常/关闭）；
+            //    绝不回声边界——会误伤对端已经开始的下一会话；
+            //  - 上行线程赢：本地 MC 先断（踢人/服关），它已在 finally 里补发了会话边界。
+            boolean downFirst = localMcClosed.compareAndSet(false, true);
+            boolean peerEnded = downFirst && readEndedByEof && running.get() && carrier.alive();
+            closeQuietly(sessionSocket);
+            awaitQuietly(uplink, 3000L);
+            mcSocket = null;
+
+            if (!running.get() || !carrier.alive()) {
+               break;   // 载具死亡 / 桥被停 → 外层统一 teardown + onClose
+            }
+            if (!reusable) {
+               break;   // 旧形态（非 mux 对端）：一条腿只服务一条会话，会话结束即拆腿（走 teardown + onClose）
+            }
+            if (peerEnded) {
+               LOGGER.info("UDP host bridge for {}: peer ended MC session (boundary), carrier stays resident", clientId);
+            } else {
+               LOGGER.info("UDP host bridge for {}: local MC session closed, carrier stays resident, waiting next session", clientId);
+            }
+            // 回到循环开头，等同一条载具上下一段首包
+         }
+         teardownCarrierHostBridge(carrier, mcSocket, failureHandled, onCloseFinal);
+      } catch (IOException e) {
+         LOGGER.error("UDP host bridge for {} failed to connect to MC server: {}", clientId, e.getMessage());
+         teardownCarrierHostBridge(carrier, mcSocket, failureHandled, onCloseFinal);
+      } catch (InterruptedException e) {
+         Thread.currentThread().interrupt();
+         teardownCarrierHostBridge(carrier, mcSocket, failureHandled, onCloseFinal);
+      }
+   }
+
+   /**
+    * 一次 MC 会话的上行泵（本地 MC → 载体）。
+    * 本地 MC 先断时给对端发会话边界（常驻模式下同一载具继续接下一会话），并叫醒阻塞中的下行读。
+    */
+   private static void bridgeMcToCarrierSession(
+      String clientId, HostBridgeCarrier carrier, Socket mcSocket, boolean reusable,
+      ReliableUdpTransport.MainReadSession session, AtomicBoolean localMcClosed
+   ) {
+      int bytesRead = 0;
+      try {
+         InputStream mcIn = mcSocket.getInputStream();
+         OutputStream udpOut = carrier.output();
+         byte[] buffer = new byte[32768];
+         while (running.get() && carrier.alive() && !mcSocket.isClosed() && (bytesRead = mcIn.read(buffer)) != -1) {
+            udpOut.write(buffer, 0, bytesRead);
+            udpOut.flush();
+         }
+         LOGGER.info("MC->UDP exit: running={} conn={} mcClosed={} read={}", new Object[]{running.get(), carrier.alive(), mcSocket.isClosed(), bytesRead});
+      } catch (IOException e) {
+         if (running.get()) {
+            LOGGER.info("MC->UDP bridge closed: {}", e.getMessage());
+         }
+      } finally {
+         boolean uplinkFirst = localMcClosed.compareAndSet(false, true);
+         if (uplinkFirst && reusable && running.get() && carrier.alive()) {
+            try {
+               carrier.endSession();
+            } catch (Exception e) {
+               LOGGER.info("MC->UDP endSession failed: {}", e.getMessage());
+            }
+         }
+         closeQuietly(mcSocket);
+         carrier.abortMainRead(session);
+      }
+   }
+
+   private static void closeQuietly(Socket socket) {
+      if (socket != null) {
+         try {
+            socket.close();
+         } catch (IOException ignored) {
+         }
+      }
+   }
+
+   private static void awaitQuietly(Future<?> future, long timeoutMs) {
+      if (future == null) {
+         return;
+      }
+      try {
+         future.get(timeoutMs, TimeUnit.MILLISECONDS);
+      } catch (Exception ignored) {
+         future.cancel(true);
+      }
    }
 
    /** UDP host 桥失败收尾（幂等）：关闭本地 MC 套接字并回调 onClose；watchdog 与主流程并发触发只执行一次。 */
@@ -1783,83 +2040,6 @@ public class P2PBridge {
 
       if (onClose != null) {
          onClose.run();
-      }
-   }
-
-   private static void bridgeCarrierToMc(HostBridgeCarrier carrier, Socket mcSocket, Runnable onClose) {
-      InputStream udpIn = carrier.input();
-      OutputStream mcOut = null;
-      int bytesRead = 0;
-
-      try {
-         mcOut = mcSocket.getOutputStream();
-         byte[] buffer = new byte[32768];
-
-         while (running.get() && carrier.alive() && !mcSocket.isClosed() && (bytesRead = udpIn.read(buffer)) != -1) {
-            mcOut.write(buffer, 0, bytesRead);
-            mcOut.flush();
-         }
-
-         LOGGER.info(
-            "UDP->MC exit: running={} conn={} mcClosed={} read={}", new Object[]{running.get(), carrier.alive(), mcSocket.isClosed(), bytesRead}
-         );
-      } catch (IOException e) {
-         if (running.get()) {
-            LOGGER.info("UDP->MC bridge closed: {}", e.getMessage());
-         }
-      } finally {
-         try {
-            mcSocket.shutdownOutput();
-         } catch (IOException var18) {
-         }
-
-         try {
-            mcSocket.close();
-         } catch (IOException var17) {
-         }
-
-         if (onClose != null) {
-            onClose.run();
-         }
-      }
-   }
-
-   private static void bridgeMcToCarrier(HostBridgeCarrier carrier, Socket mcSocket, Runnable onClose) {
-      InputStream mcIn = null;
-      OutputStream udpOut = null;
-      int bytesRead = 0;
-
-      try {
-         mcIn = mcSocket.getInputStream();
-         udpOut = carrier.output();
-         byte[] buffer = new byte[32768];
-
-         while (running.get() && carrier.alive() && !mcSocket.isClosed() && (bytesRead = mcIn.read(buffer)) != -1) {
-            udpOut.write(buffer, 0, bytesRead);
-            udpOut.flush();
-         }
-
-         LOGGER.info(
-            "MC->UDP exit: running={} conn={} mcClosed={} read={}", new Object[]{running.get(), carrier.alive(), mcSocket.isClosed(), bytesRead}
-         );
-      } catch (IOException e) {
-         if (running.get()) {
-            LOGGER.info("MC->UDP bridge closed: {}", e.getMessage());
-         }
-      } finally {
-         try {
-            mcSocket.close();
-         } catch (IOException var18) {
-         }
-
-         try {
-            carrier.shutdown();
-         } catch (Exception var17) {
-         }
-
-         if (onClose != null) {
-            onClose.run();
-         }
       }
    }
 

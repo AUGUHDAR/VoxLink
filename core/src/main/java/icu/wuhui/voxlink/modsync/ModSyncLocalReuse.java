@@ -169,8 +169,4 @@ public final class ModSyncLocalReuse {
       return new Index(bySha1, bySize);
    }
 
-   /** 清空缓存（实例增删后由界面主动调用）。 */
-   public static void invalidate() {
-      CACHE.clear();
    }
-}

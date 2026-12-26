@@ -79,6 +79,7 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
    private final Screen parent;
    private final String roomCode;
    private final String password;
+   private final boolean appRoom;
    private String voxlinkStatusText = "";
    private int voxlinkStatusColor = VoxLinkColors.MUTED;
    private volatile boolean voxlinkFinal = false;
@@ -111,17 +112,22 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
    private boolean scopePicked = false;
 
    public AttemptingJoinScreen(Screen parent, String roomCode, String password) {
-      this(parent, roomCode, password, false);
+      this(parent, roomCode, password, false, false);
    // 新一次加入：清上次 bypass，获取模组页每次都重新弹
    icu.wuhui.voxlink.modsync.ModSyncGuestService.clearGateFor(this.roomCode);
    }
 
    public AttemptingJoinScreen(Screen parent, String roomCode, String password, boolean modSyncChecked) {
+      this(parent, roomCode, password, modSyncChecked, false);
+   }
+
+   public AttemptingJoinScreen(Screen parent, String roomCode, String password, boolean modSyncChecked, boolean appRoom) {
       super(Component.translatable("voxlink.attempting_join"));
       this.parent = parent;
       this.roomCode = roomCode != null ? roomCode : "";
       this.password = password;
       this.modSyncChecked = modSyncChecked;
+      this.appRoom = appRoom;
    }
 
    public Screen entryScreen() {
@@ -144,7 +150,7 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
       } else if (room != null && room.isConnectionFailed()) {
          this.active = false;
          this.voxlinkFinal = true;
-         this.voxlinkStatusText = Component.translatable("voxlink.connection.all_failed").getString();
+         this.voxlinkStatusText = this.withAppRoomHint(Component.translatable("voxlink.connection.all_failed").getString());
          this.voxlinkStatusColor = VoxLinkColors.ERROR;
       } else if (room != null && room.getLocalBridgePort() > 0) {
          this.voxlinkStatusText = Component.translatable("voxlink.connection.bridge_setup").getString();
@@ -394,11 +400,19 @@ public class AttemptingJoinScreen extends VoxLinkScreenBase {
       }
    }
 
+   private String withAppRoomHint(String message) {
+      if (!this.appRoom) {
+         return message;
+      }
+      String hint = Component.translatable("voxlink.connection.maybe_not_mc").getString();
+      return message == null || message.isEmpty() ? hint : message + " · " + hint;
+   }
+
    private void onFailed(String msg) {
       // 加入失败后放行门控缓存：下次再加入可重新看到必装模组下载窗
       icu.wuhui.voxlink.modsync.ModSyncGuestService.clearGateFor(this.roomCode);
       this.voxlinkFinal = true;
-      this.voxlinkStatusText = msg;
+      this.voxlinkStatusText = this.withAppRoomHint(msg);
       this.voxlinkStatusColor = VoxLinkColors.ERROR;
       this.active = false;
       this.stopConnectionMonitor();

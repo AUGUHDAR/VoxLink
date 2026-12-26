@@ -214,9 +214,6 @@ public class ConnectionManager {
    volatile ReliableUdpTransport turnTransport = null;
    /** TURN 全流程进行中（防重复触发 + 按钮置灰）。 */
    volatile boolean turnInProgress = false;
-   /** 后台 P2P 升级监视器（10 分钟窗口，2026-10-05 用户规则）任务句柄与截止时刻。 */
-   volatile ScheduledFuture<?> turnBgMonitorTask = null;
-   volatile long turnBgDeadlineMs = 0L;
    /** 黄金打洞: 中继后继续用前台打洞系统; 10 分钟窗口。 */
    volatile java.util.concurrent.ScheduledFuture<?> goldenPunchTask = null;
    volatile boolean goldenPunchActive = false;
@@ -250,18 +247,14 @@ public class ConnectionManager {
    final java.util.concurrent.ConcurrentHashMap<String, UdpHolePuncher> precollectPunchers = new java.util.concurrent.ConcurrentHashMap<>();
 
    final java.util.concurrent.ConcurrentHashMap<String, Integer> precollectedMappedPorts = new java.util.concurrent.ConcurrentHashMap<>();
-   /** legacy 2s 早打任务: 必须可取消。 */
-   volatile java.util.concurrent.ScheduledFuture<?> turnEarlyPunchTask = null;
+   final AtomicBoolean precollectSampleBusy = new AtomicBoolean(false);
+   final AtomicInteger joinerPrearmGen = new AtomicInteger(1);
    volatile boolean goldenPunchWeakProfileApplied = false;
    volatile long goldenPunchStartMs = 0L;
 
    /** 黄金期进度日志的分桶号（每 30s 一行，避免刷屏）。 */
    volatile long goldenPunchLastLogBucket = -1L;
-   volatile long goldenPunchLastAttemptMs = 0L;
    volatile long goldenPunchLastRelayProbeMs = 0L;
-   final Object goldenPunchRelayProbeLock = new Object();
-   final java.util.concurrent.ConcurrentHashMap<String, UdpHolePuncher> goldenPunchers = new java.util.concurrent.ConcurrentHashMap<>();
-   final java.util.Set<String> goldenGuestTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
    /** 切换观测任务句柄（次路径稳定性计数）。 */
    volatile ScheduledFuture<?> turnSwitchWatchTask = null;
    final AtomicInteger turnSwitchStreak = new AtomicInteger(0);
@@ -270,8 +263,6 @@ public class ConnectionManager {
    // P2P 转正后热备观察
    volatile ScheduledFuture<?> turnStandbyWatchTask;
    final AtomicBoolean turnBgPunchWon = new AtomicBoolean(false);
-   /** 10 分钟窗口耗尽：本连接周期不再后台尝试 P2P，退出重进才重置。 */
-   volatile boolean turnP2pGivenUp = false;
 
    /** 智能触发 v2: 同 IP 回环自探测结论(仅同公网 IP 时会跑一次)。 */
    volatile int selfLoopbackState = 0;
@@ -286,8 +277,6 @@ public class ConnectionManager {
    volatile boolean turnSwitchedToP2p = false;
    /** TURN 保活定时任务（teardown 必须取消，防任务泄漏）。 */
    volatile ScheduledFuture<?> turnKeepaliveTask = null;
-   /** 后台监视器 tick 计数（30s/次；奇数次触发玩家中继相位 = 60s）。 */
-   final AtomicInteger turnBgTicks = new AtomicInteger(0);
    /**
     * 玩家中继热备（TURN 模式下后台静默建立的 G1 备用通路）：
     * 不建桥、不动连接状态；TURN 死亡时自动转正 + 程序化重连，把"手动退出重进"变成几秒自愈。
@@ -3711,6 +3700,8 @@ public void startFallbackMonitor(ConnectionFallback fallback, RoomManager.RoomSt
 
 
 
+      this.punchGeneration.incrementAndGet();
+
       int round = this.continuousRetryRound.incrementAndGet();
       this.connectionCycleActive.set(true);
 
@@ -3902,10 +3893,6 @@ public void handleRelayReady(String from, JsonObject data) {
    /** TURN 通路是否活跃（未切换到 P2P 前都算，供按钮隐藏/状态显示）。 */
    public boolean isTurnActive() {
       return (this.turnSession != null || this.stdTurnSession != null) && !this.turnSwitchedToP2p;
-   }
-
-   public boolean isTurnP2pGivenUp() {
-      return this.turnP2pGivenUp;
    }
 
    /** from 是否为本端当前 TURN 对端（guest 侧恒为 "host"，host 侧为 joiner clientId）。多房客时防误杀他人会话。 */
@@ -4114,42 +4101,9 @@ private void cancelHotstandbyKeepalive() {
       TurnCarrier.cancelHotstandbyKeepalive(this);
    }
 
-   /**
-    * 后台 P2P 升级监视器：TURN 建立后跑 10 分钟窗口，每 30s 双方协同低频打洞直连。
-    * 成功 → 次路径挂入 → 连续 20s 稳定收包 → promote 平滑切换 → 宽限后释放 TURN。
-    * 窗口耗尽未成功 → turnP2pGivenUp=true（本连接周期不再尝试，退出重进重置）。
-    */
-private void startTurnBgMonitor(RoomManager.RoomState state) {
-      TurnCarrier.startTurnBgMonitor(this, state);
-   }
-
-   /** 玩家中继热备尝试：走既有 relay_request 链路，host 正常派发；打通后仅存热备不建桥。 */
-private void attemptBgPlayerRelay(RoomManager.RoomState state) {
-      TurnCarrier.attemptBgPlayerRelay(this, state);
-   }
-
-private void cancelTurnBgMonitor() {
-      TurnCarrier.cancelTurnBgMonitor(this);
-   }
-
-   /** 一轮后台直连协同打洞：本端 punch 对端 mapped 地址，同时用信号唤醒对端 punch 本端。 */
-private void attemptBgDirectPunch(RoomManager.RoomState state) {
-      TurnCarrier.attemptBgDirectPunch(this, state);
-   }
-
-   /** 5s 短窗 puncher：成功即把直连 socket 作为次路径挂入 TURN transport。 */
-private void startBgDirectPuncher(RoomManager.RoomState state, String ip, int port) {
-      TurnCarrier.startBgDirectPuncher(this, state, ip, port);
-   }
-
-   /** host 收 turn_bg_punch：拿 guest 最新 mapped 地址，起本端 puncher 完成双向协同。 */
+   /** host 收 turn_bg_punch：黄金期目标由前台周期决定。 */
 public void handleTurnBgPunch(String from, JsonObject data) {
       TurnCarrier.handleTurnBgPunch(this, from, data);
-   }
-
-   /** 直连通了：挂次路径（双收）→ 观测 20s 稳定 → promote 切发送 → 宽限后释放 TURN。 */
-private void onBgDirectPath(RoomManager.RoomState state, DatagramSocket socket, InetSocketAddress addr) {
-      TurnCarrier.onBgDirectPath(this, state, socket, addr);
    }
 
    /**
@@ -4611,7 +4565,6 @@ void leaveRoomOnFailure(RoomManager.RoomState state) {
       // 开关类残留会让下一位房客/下一次连接误判"已连上""已切P2P"
       this.connectionWon.set(false);
       this.turnSwitchedToP2p = false;
-      this.turnBgTicks.set(0);
       // 新会话才重新允许一次 SimOpen
       this.sessionSimOpenStarted.set(false);
       this.sessionSimOpenFuture = null;
@@ -4660,7 +4613,6 @@ void leaveRoomOnFailure(RoomManager.RoomState state) {
       this.turnSwitchRollbacks.set(0);
       this.connectionWon.set(false);
       this.turnSwitchedToP2p = false;
-      this.turnBgTicks.set(0);
       this.sessionSimOpenStarted.set(false);
       this.sessionSimOpenFuture = null;
       this.firstSweepDoneMs = 0L;

@@ -1,8 +1,10 @@
 package icu.wuhui.voxlink.room;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import icu.wuhui.voxlink.VoxLinkMod;
@@ -78,27 +80,55 @@ public final class HostPortPrecollect {
             stop(cm);
             return;
          }
-         List<String> stunUrls = cm.stunUrlsProbedFirst();
-         if (stunUrls == null || stunUrls.size() < 2) {
+         if (!cm.precollectSampleBusy.compareAndSet(false, true)) {
             return;
          }
-         for (Map.Entry<String, UdpHolePuncher> e : cm.precollectPunchers.entrySet()) {
-            UdpHolePuncher p = e.getValue();
-            if (p == null || p.getSocket() == null || p.getSocket().isClosed()) {
-               continue;
+         // 阻塞 STUN 不得占用单线程调度器
+         CompletableFuture.runAsync(() -> {
+            try {
+               sampleOnce(cm, state);
+            } catch (Exception e) {
+               VoxLinkMod.LOGGER.debug("[HostPrecollect] tick error: {}", e.getMessage());
+            } finally {
+               cm.precollectSampleBusy.set(false);
             }
-            StunProbe.PublicMappedAddress[] dual = StunProbe.discoverMappedAddressDual(
-               p.getSocket(), stunUrls.get(0), stunUrls.get(1));
-            StunProbe.PublicMappedAddress chosen = UdpPunchEngine.pickFamilyConsistent(dual, null);
-            if (chosen != null) {
-               cm.precollectedMappedPorts.put(e.getKey(), chosen.port());
-            }
-         }
-         if (!cm.precollectedMappedPorts.isEmpty() && state.roomInfo.getMyMappedPort() <= 0) {
-            state.roomInfo.setMyMappedPort(cm.precollectedMappedPorts.values().iterator().next());
-         }
+         });
       } catch (Exception e) {
          VoxLinkMod.LOGGER.debug("[HostPrecollect] tick error: {}", e.getMessage());
+      }
+   }
+
+   private static void sampleOnce(ConnectionManager cm, RoomManager.RoomState state) {
+      List<String> stunUrls = cm.stunUrlsProbedFirst();
+      if (stunUrls == null || stunUrls.size() < 2) {
+         return;
+      }
+      Map<String, Integer> fresh = new HashMap<>();
+      for (Map.Entry<String, UdpHolePuncher> e : new ArrayList<>(cm.precollectPunchers.entrySet())) {
+         if (cm.precollectState != state) {
+            return;
+         }
+         UdpHolePuncher p = e.getValue();
+         if (p == null || p.getSocket() == null || p.getSocket().isClosed()) {
+            continue;
+         }
+         StunProbe.PublicMappedAddress[] dual = StunProbe.discoverMappedAddressDual(
+            p.getSocket(), stunUrls.get(0), stunUrls.get(1));
+         StunProbe.PublicMappedAddress chosen = UdpPunchEngine.pickFamilyConsistent(dual, null);
+         if (chosen != null) {
+            fresh.put(e.getKey(), chosen.port());
+         }
+      }
+      if (cm.precollectState != state || cm.roomManager.currentRoom.get() != state) {
+         return;
+      }
+      for (Map.Entry<String, Integer> e : fresh.entrySet()) {
+         if (cm.precollectPunchers.containsKey(e.getKey()) && e.getValue() != null && e.getValue() > 0) {
+            cm.precollectedMappedPorts.put(e.getKey(), e.getValue());
+         }
+      }
+      if (!cm.precollectedMappedPorts.isEmpty() && state.roomInfo.getMyMappedPort() <= 0) {
+         state.roomInfo.setMyMappedPort(cm.precollectedMappedPorts.values().iterator().next());
       }
    }
 
@@ -115,6 +145,15 @@ public final class HostPortPrecollect {
          }
       }
       return null;
+   }
+
+   /** 取预收集 socket 并登记为主打洞 socket。 */
+   static UdpHolePuncher leaseHostPuncher(ConnectionManager cm) {
+      UdpHolePuncher p = takePrecollectedSocket(cm);
+      if (p != null) {
+         cm.activeHolePunchers.put("host", p);
+      }
+      return p;
    }
 
    /** 房客到达时把预收集的端口并入前台目标集。 */

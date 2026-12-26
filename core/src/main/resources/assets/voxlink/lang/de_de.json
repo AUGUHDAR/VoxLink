@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "TURN-Relay wird versucht...",
   "voxlink.logui.success": "Verbindung hergestellt!",
   "voxlink.logui.peer_left": "Der andere Spieler hat verlassen",
+  "voxlink.connection.maybe_not_mc": "Beitritt fehlgeschlagen – möglicherweise kein Minecraft-Raum (oder Host-Port/Version passt nicht)",
   "voxlink.connection.all_failed": "Verbindung fehlgeschlagen :(",
   "voxlink.logui.lan": "P2P-Direktverbindung (LAN / IPv6 / UDP Hole Punching) wird versucht...",
   "voxlink.logui.reverse": "Reverse Hole Punching wird versucht...",

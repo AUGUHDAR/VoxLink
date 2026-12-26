@@ -92,6 +92,7 @@
   "voxlink.logui.turn_relay": "Trying TURN relay...",
   "voxlink.logui.success": "Connected!",
   "voxlink.logui.peer_left": "The other player left",
+  "voxlink.connection.maybe_not_mc": "Join failed — this may not be a Minecraft room (or the host port/version does not match)",
   "voxlink.connection.all_failed": "Connection failed :(",
   "voxlink.logui.lan": "Trying P2P direct connection (LAN / IPv6 / UDP hole punch)...",
   "voxlink.logui.reverse": "Trying reverse hole punch...",

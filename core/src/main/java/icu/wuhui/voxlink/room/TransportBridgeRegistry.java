@@ -425,6 +425,15 @@ public final class TransportBridgeRegistry {
 
          if (localPort > 0) {
 
+            // 常见于直连已先胜、迟到的中继载具才到达：保留现有活载具，不重连 MC、不覆盖状态。
+            if (P2PBridge.getJoinerCarrier() != transport) {
+               VoxLinkMod.LOGGER.info("[Bridge] extra carrier ignored; existing joiner carrier kept on port {}", localPort);
+               cm.connectionCycleActive.set(false);
+               if (cm.connectionWon.get()) {
+                  return;
+               }
+            }
+
             if (cm.dualRaceActive) {
 
                cm.claimVoxlinkDualWin();

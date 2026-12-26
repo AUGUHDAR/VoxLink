@@ -87,6 +87,7 @@
   "voxlink.logui.turn_relay": "TURNリレーを試行中…",
   "voxlink.logui.success": "接続成功！",
   "voxlink.logui.peer_left": "相手が退出しました",
+  "voxlink.connection.maybe_not_mc": "参加に失敗しました。Minecraft ではない部屋の可能性があります（またはホストのポート/バージョンが一致しません）",
   "voxlink.connection.all_failed": "接続失敗 :(",
   "voxlink.logui.lan": "P2P直接接続（LAN / IPv6 / UDPポート開放）を試行中…",
   "voxlink.logui.reverse": "リバースパンチを試行中…",

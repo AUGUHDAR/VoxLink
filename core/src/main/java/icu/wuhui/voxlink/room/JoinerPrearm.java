@@ -1,6 +1,7 @@
 package icu.wuhui.voxlink.room;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.network.StunProbe;
@@ -20,8 +21,10 @@ public final class JoinerPrearm {
 
    static void start(ConnectionManager cm) {
       stop(cm);
+      final int gen = cm.joinerPrearmGen.incrementAndGet();
       final long t0 = MonotonicClock.nowMs();
-      cm.scheduler.execute(() -> {
+      // 阻塞 STUN 不得占用单线程调度器
+      CompletableFuture.runAsync(() -> {
          try {
             UdpHolePuncher p = new UdpHolePuncher();
             cm.applyPunchTemplate(p);
@@ -41,6 +44,10 @@ public final class JoinerPrearm {
                p.close();
                return;
             }
+            if (gen != cm.joinerPrearmGen.get()) {
+               p.close();
+               return;
+            }
             cm.joinerPrearmedPuncher = p;
             cm.joinerPrearmedQuad = res;
             cm.joinerPrearmedAtMs = t0;
@@ -53,6 +60,7 @@ public final class JoinerPrearm {
    }
 
    static void stop(ConnectionManager cm) {
+      cm.joinerPrearmGen.incrementAndGet();
       UdpHolePuncher p = cm.joinerPrearmedPuncher;
       cm.joinerPrearmedPuncher = null;
       cm.joinerPrearmedQuad = null;

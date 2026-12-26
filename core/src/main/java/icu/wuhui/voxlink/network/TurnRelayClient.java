@@ -369,11 +369,6 @@ public class TurnRelayClient {
       });
    }
 
-   public static void invalidateProbeCache() {
-      probeCache = null;
-      probeCacheAtMs = 0L;
-   }
-
    public static CompletableFuture<List<ProbeResult>> probeNodes(List<NodeInfo> nodes) {
       List<NodeInfo> candidates = nodes;
       if (nodes.size() > PROBE_MAX_NODES) {

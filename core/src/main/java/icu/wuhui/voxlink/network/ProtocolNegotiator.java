@@ -35,9 +35,16 @@ public final class ProtocolNegotiator {
     * 任一端旧版时线上字节格式与历史版本完全一致，且不通过该候选者做玩家中继。
     */
    public static final String CAP_RELAY_MUX_V1 = "relayMuxV1";
+   /**
+    * 常驻桥（residentBridgeV1）：房主侧一条载具跨多条 MC 会话常驻——会话结束只关本地 MC 连接，
+    * 以 mux chan0 的 1 字节 EOF 当"本次会话结束"边界，载具留给下一条连接（列表 ping 结束不再把腿用掉）。
+    * 双方声明时 TURN 承载也开 mux（turn_alloc 里带 residentBridge=true 声明）；房客据此在会话结束后
+    * 不再重建承载。任一端旧版不声明 → TURN 不开 mux、房主桥一会话一腿，线上字节与历史版本一致。
+    */
+   public static final String CAP_RESIDENT_BRIDGE_V1 = "residentBridgeV1";
    /** 房主分批下发 holepunch_mapped。 */
    public static final String CAP_HOST_TRICKLE_V1 = "hostTrickleV1";
-   public static final Set<String> CURRENT_CAPABILITIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("relay", "ice_restart", "continuous_retry", CAP_PUNCH_AUTH_V1, CAP_OVERLAY_AUTH_V1, CAP_MOD_SYNC_V1, CAP_STD_TURN_V1, CAP_RELAY_MUX_V1, CAP_HOST_TRICKLE_V1)));
+   public static final Set<String> CURRENT_CAPABILITIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList("relay", "ice_restart", "continuous_retry", CAP_PUNCH_AUTH_V1, CAP_OVERLAY_AUTH_V1, CAP_MOD_SYNC_V1, CAP_STD_TURN_V1, CAP_RELAY_MUX_V1, CAP_RESIDENT_BRIDGE_V1, CAP_HOST_TRICKLE_V1)));
 
    private ProtocolNegotiator() {
    }
@@ -78,11 +85,6 @@ public final class ProtocolNegotiator {
       return peer != null && peer.capabilities != null && peer.capabilities.contains(CAP_OVERLAY_AUTH_V1);
    }
 
-   /** 对端是否声明 stdTurnV1（unused here, kept for parity）。 */
-   public static boolean supportsStdTurn(RoomInfo.PeerInfo peer) {
-      return peer != null && peer.capabilities != null && peer.capabilities.contains(CAP_STD_TURN_V1);
-   }
-
    /** 对端是否声明 relayMuxV1（玩家中继 v2 数据面，候选者筛选条件）。 */
    public static boolean supportsRelayMux(RoomInfo.PeerInfo peer) {
       return peer != null && peer.capabilities != null && peer.capabilities.contains(CAP_RELAY_MUX_V1);
@@ -93,9 +95,9 @@ public final class ProtocolNegotiator {
       return room != null && !room.isHostLegacy() && room.getHostCapabilities().contains(CAP_RELAY_MUX_V1);
    }
 
-   /** 对端是否声明 hostTrickleV1。 */
-   public static boolean supportsHostTrickle(RoomInfo.PeerInfo peer) {
-      return peer != null && peer.capabilities != null && peer.capabilities.contains(CAP_HOST_TRICKLE_V1);
+   /** 房主侧能力是否声明 residentBridgeV1（加入方视角：常驻桥 + TURN 承载可进 mux）。 */
+   public static boolean hostSupportsResidentBridge(RoomInfo room) {
+      return room != null && !room.isHostLegacy() && room.getHostCapabilities().contains(CAP_RESIDENT_BRIDGE_V1);
    }
 
    /** 本端自身能力表是否含指定能力（新构建恒真，保留入口以便未来按配置降级）。 */

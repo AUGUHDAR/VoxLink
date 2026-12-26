@@ -168,19 +168,37 @@
 
 限制：`mods` ≤ 256 条、整个 manifest ≤ 128KB（超出截断/拒绝）、缓存 TTL 600s。
 
-### 3.4 房主清单构建算法（严格参考 [`ModSyncManifestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java)）
+### 3.4 房主清单构建算法（严格参考 [`ModSyncManifestService.java`](../core/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java)）
 
 1. 枚举所选实例 mods 目录 jar，逐个算 sha1；
 2. `POST https://api.modrinth.com/v2/version_files`，body `{"hashes":[…],"algorithm":"sha1"}`，
    64 个/块 → sha1 → 版本对象；查不到的进 `unknownMods`；单块失败降级继续；
-3. `GET https://api.modrinth.com/v2/projects?ids=[…]` 批量取项目元数据
-   （**必须同时包含自有 mod 与依赖的 project_id**——漏掉自有 ids 曾导致必装清单恒为 0 的生产事故）；
-4. 两档：
-   - `required`：以 client_side 非 `optional`/`unsupported` 的模组为根，沿 `dependencies` 中
-     `dependency_type=="required"` 闭包（BFS，visited 按 project_id 去重），剔除 server-only；
-   - `all`：全部 MR 可识别模组（server-only 除外），不区分 client_side；
-5. User-Agent 带产品标识（如 `KAMUCL-App/<版本>`）；HTTP 429 按 `Retry-After` 退避；
+   **MR 只负责补下载地址/图标/版本名，不参与必装集合判定**；
+3. 读取每个 jar 内元数据（零网络）：`fabric.mod.json` / `quilt.mod.json` 的
+   `environment`、`provides`、`depends`；`META-INF/(neoforge.)mods.toml` 的
+   `[[mods]]` 与 `[[dependencies.*]]`（`mandatory=true` 或 `type="required"` 且
+   `side != SERVER`）；`mcmod.info` 的 `clientSideOnly` / `dependencies`；
+   平台伪 id（minecraft/fabricloader/java/forge/neoforge/quilt_loader/fml）过滤掉；
+4. `required` 闭包（`ModJarGraph.requiredClosure` / Rust `jarmeta::required_closure`）：
+   - 根判定以 jar 内元数据优先：`environment` 非空时只看它——`server` 不进根，
+     `client` / `*`（含 mcmod `clientSideOnly`）一律入根；
+   - jar 没写环境时（Forge/NeoForge TOML 无 environment 字段、无元数据）才回退网络：
+     MR `client_side` 为 `required`/未知 → 入根，`optional` / `unsupported` → 不进根；
+     网络也拿不到 → 入根（宁滥勿缺）；
+   - 再沿 jar 内 `depends` 在本地 modId/provides 索引上走 BFS 传递闭包（补 API 漏填的依赖）；
+   - 混装兼容：元数据格式按 jar 内容识别（fabric.mod.json / quilt.mod.json 优先，其次
+     META-INF/(neoforge.)mods.toml，最后 mcmod.info），不看宿主加载器——Forge 宿主用
+     信雅互联装 Fabric mod、Fabric 宿主用 Kilt 装 Forge mod 均按各自 jar 元数据处理；
+   - 混装桥强制必装：宿主目录里检测到另一加载器格式的 jar 时（Forge/NeoForge 宿主有
+     fabric/quilt 格式 jar → 信雅互联；Fabric 宿主有 forge/neoforge 格式 jar → Kilt），
+     对应桥 mod（按 modId/provides `connector` / `kilt` 或 MR slug 识别）无视
+     optional 判定强制入根，并沿其 depends 拉依赖（如 connector → launchpad）；
+   - `required.unknownMods` = 闭包内且 MR 查不到的 jar；`all.unknownMods` = 全部 MR 查不到的 jar；
+5. `all`：全部 MR 可识别模组（server-only 除外），不区分 client_side；
+6. `POST /v2/projects?ids=` 仅查自有可识别 mod 的 project_id；
+7. User-Agent 带产品标识（如 `KAMUCL-App/<版本>`）；HTTP 429 按 `Retry-After` 退避；
    4xx 永久失败不重试；5xx/网络错误重试 3 次（1s/3s 退避）。
+8. 磁盘缓存根带 `"gen": 2`（代际标记），旧缓存缺 gen 或 gen 不符直接丢弃重建。
 
 ### 3.5 房客侧 diff（严格参考 [`ModSyncGuestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java)）
 
@@ -459,7 +477,7 @@ channelBind 全在后台执行器（离信令分发线程）→ 建 RUDP transpo
 | [`network/TicketClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TicketClient.java) | 工单客户端全文（零 MC 依赖） |
 | [`room/ConnectionManager.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/room/ConnectionManager.java) | stdTurn/host/guest 流程、时序预算、后台升级监视器、红线 |
 | [`ui/RelatedLinksScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/RelatedLinksScreen.java) | 8 链接权威来源 |
-| [`modsync/ModSyncManifestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java) | 房主两档构建+本地缓存+按需应答 |
+| [`modsync/ModSyncManifestService.java`](../core/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java) | 房主两档构建+本地缓存+按需应答 |
 | [`modsync/ModSyncEntry.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncEntry.java) | manifest Entry 结构 |
 | [`modsync/ModSyncGuestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java) | 房客门控/diff/重试预算/门控可见化 |
 | [`modsync/ModSyncSelectScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncSelectScreen.java) | 房客选择界面参考 |

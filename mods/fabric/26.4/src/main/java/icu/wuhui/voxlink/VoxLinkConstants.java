@@ -28,6 +28,7 @@ public final class VoxLinkConstants {
          case "26.2" -> 776;
          case "26.3" -> 777;
          case "26.4" -> 778;
+         case "26.4.1" -> 779;
          default -> 0;
       };
    }

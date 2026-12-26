@@ -156,7 +156,7 @@ public class StdTurnClient {
       byte[] build(byte[] integrityKey) {
          byte[] attrBytes = this.attrs.toByteArray();
          if (integrityKey == null) {
-            return finish(attrBytes, attrBytes.length, false, 0);
+            return finish(attrBytes, attrBytes.length, false);
          }
          // 第一步：length 计到 MI 属性结束（+24），算 MI
          int lenWithMi = attrBytes.length + 24;
@@ -173,10 +173,10 @@ public class StdTurnClient {
          withMi[attrBytes.length + 3] = 20;
          System.arraycopy(mi, 0, withMi, attrBytes.length + 4, 20);
          // 第二步：length 计到 FP 结束（+8），算 CRC32
-         return finish(withMi, withMi.length + 8, true, 0);
+         return finish(withMi, withMi.length + 8, true);
       }
 
-      private byte[] finish(byte[] attrBytes, int totalLen, boolean withFp, int unused) {
+      private byte[] finish(byte[] attrBytes, int totalLen, boolean withFp) {
          byte[] head = header(this.type, totalLen, this.txId);
          if (!withFp) {
             byte[] out = new byte[head.length + attrBytes.length];
