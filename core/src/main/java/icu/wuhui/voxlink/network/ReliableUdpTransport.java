@@ -127,6 +127,8 @@ public class ReliableUdpTransport implements AutoCloseable {
    private long lastHeartbeatMs = System.currentTimeMillis();
    private int heartbeatFailStreak = 0;
    private boolean heartbeatEverRx = false;
+   // 是否收到过对端合法帧（直连已证实判据，跨线程读）
+   private volatile boolean peerRxSeen = false;
    // TX死检测(仅scheduler线程): 在途包oldest零推进
    private int txNoAckStreak = 0;
    private int txNoAckLastOldest = -1;
@@ -499,6 +501,11 @@ public class ReliableUdpTransport implements AutoCloseable {
       return this.lastRecvTime;
    }
 
+   /** 是否收到过对端任一合法帧（直连已证实的判据）。 */
+   public boolean isPeerConfirmed() {
+      return this.peerRxSeen;
+   }
+
    /** 载具热切排干用：是否还有未被确认的出口数据（含积压重传队列）。 */
    public boolean hasPendingOutbound() {
       return !this.pendingAcks.isEmpty();
@@ -723,6 +730,7 @@ public class ReliableUdpTransport implements AutoCloseable {
                return;
             }
             this.consecutiveAuthDrops = 0;
+            this.peerRxSeen = true;
          }
 
          byte type = buf[2];

@@ -1961,8 +1961,15 @@ public final class RelayOrchestrator {
       }
       cm.autoRelayDirectorTask = cm.scheduler.scheduleAtFixedRate(() -> {
          try {
-            if (cm.connectionWon.get() || cm.roomManager.currentRoom.get() != state) {
+            if (cm.roomManager.currentRoom.get() != state) {
                cm.stopAutoRelayDirector();
+               return;
+            }
+            if (cm.connectionWon.get()) {
+               // 判胜未证实（直连还没收到对端帧）：待命，不动作
+               if (cm.isTurnActive() || !cm.isDirectUnconfirmed()) {
+                  cm.stopAutoRelayDirector();
+               }
                return;
             }
 

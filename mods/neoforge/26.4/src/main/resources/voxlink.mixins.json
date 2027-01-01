@@ -12,7 +12,8 @@
     ],
     "mixins": [
         "UUIDUtilMixin",
-        "CommandNodeAccessor"
+        "CommandNodeAccessor",
+        "ServerPlayerPermissionMixin"
     ],
     "injectors": {
         "defaultRequire": 0

@@ -4,6 +4,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.tree.CommandNode;
 import icu.wuhui.voxlink.VoxLinkMod;
 import icu.wuhui.voxlink.mixin.CommandNodeAccessor;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
@@ -27,6 +28,13 @@ public final class LanCommandRegistry {
    };
    /** 仅 Fabric 走 accessor 路径 */
    private static final boolean ACCESSOR_PATH_USABLE = isFabricLoaderPresent();
+   /** 26.4+ 命令树只认 PermissionProviderCheck（自定义 Predicate 会在 Commands 构造里抛崩） */
+   private static final boolean PERMISSION_PROVIDER_CHECK_RUNTIME =
+      classPresent("net.minecraft.server.permissions.PermissionProviderCheck") && classPresent("net.minecraft.commands.CommandBox");
+   private static final String PROVIDER_CHECK_CLASS = "net.minecraft.server.permissions.PermissionProviderCheck";
+   private static final String PERMISSION_BRIDGE_CLASS = "icu.wuhui.voxlink.command.LanPermissionBridge";
+   private static volatile boolean bridgeLookupDone;
+   private static volatile Method bridgeWrapRequirement;
 
    private LanCommandRegistry() {
    }
@@ -77,11 +85,21 @@ public final class LanCommandRegistry {
     */
    @SuppressWarnings({"unchecked", "rawtypes"})
    private static void setRequirementBypass(CommandNode<CommandSourceStack> node, Predicate<CommandSourceStack> original, String name, List<String> failures) {
-      Predicate bypass = src -> original != null && original.test((CommandSourceStack)src) ? true : isLanHost((CommandSourceStack)src);
+      Predicate replacement;
+      if (PERMISSION_PROVIDER_CHECK_RUNTIME) {
+         replacement = voxlink$wrapPermissionRequirement(node.getRequirement());
+         if (replacement == null) {
+            // 包装失败宁可不改也不能写回自定义 lambda：26.4+ 会崩建世界
+            failures.add(name + ": permission check requirement for " + PROVIDER_CHECK_CLASS + " not wrappable");
+            return;
+         }
+      } else {
+         replacement = src -> original != null && original.test((CommandSourceStack)src) ? true : isLanHost((CommandSourceStack)src);
+      }
       if (ACCESSOR_PATH_USABLE) {
          try {
             CommandNodeAccessor accessor = (CommandNodeAccessor)node;
-            accessor.voxlink$setRequirement(bypass);
+            accessor.voxlink$setRequirement(replacement);
             VoxLinkMod.LOGGER.info("[LanCmd] Native command {} requires bypassed for LAN host", name);
             return;
          } catch (ClassCastException mixinNotApplied) {
@@ -92,10 +110,50 @@ public final class LanCommandRegistry {
       try {
          java.lang.reflect.Field requirementField = CommandNode.class.getDeclaredField("requirement");
          requirementField.setAccessible(true);
-         requirementField.set(node, bypass);
+         requirementField.set(node, replacement);
          VoxLinkMod.LOGGER.info("[LanCmd] Native command {} requires bypassed for LAN host (reflection)", name);
       } catch (Exception e) {
          failures.add(name + ": " + e);
+      }
+   }
+
+   /**
+    * 26.4+：把节点 requirement（PermissionProviderCheck）交给模板侧 {@code LanPermissionBridge} 包成
+    * "原检查 或 LAN 房主标记" 的新 PermissionProviderCheck；桥接类不存在或失败返回 null。
+    */
+   private static Predicate<?> voxlink$wrapPermissionRequirement(Object current) {
+      if (current == null || !PROVIDER_CHECK_CLASS.equals(current.getClass().getName())) {
+         return null;
+      }
+      try {
+         Method m = bridgeWrapRequirement;
+         if (!bridgeLookupDone) {
+            try {
+               Class<?> bridge = Class.forName(PERMISSION_BRIDGE_CLASS, true, LanCommandRegistry.class.getClassLoader());
+               m = bridge.getMethod("wrapRequirement", Object.class);
+            } catch (ClassNotFoundException missingBridge) {
+               m = null;
+            }
+            bridgeWrapRequirement = m;
+            bridgeLookupDone = true;
+         }
+         if (m == null) {
+            return null;
+         }
+         Object wrapped = m.invoke(null, current);
+         return wrapped instanceof Predicate<?> p ? p : null;
+      } catch (Throwable t) {
+         VoxLinkMod.LOGGER.warn("[LanCmd] PermissionProviderCheck requirement wrap failed: {}", t.toString());
+         return null;
+      }
+   }
+
+   private static boolean classPresent(String name) {
+      try {
+         Class.forName(name, false, LanCommandRegistry.class.getClassLoader());
+         return true;
+      } catch (ClassNotFoundException e) {
+         return false;
       }
    }
 

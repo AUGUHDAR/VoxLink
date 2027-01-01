@@ -111,7 +111,8 @@ public final class TurnCarrier {
 
       // 边缘情况：guest 点中继期间直连恰好打通——host 桥已按直连建立，
       // 此时再建 TURN 桥会同 clientId 双桥冲突，静默忽略（guest 兜底超时自动释放会话）
-      if (cm.connectionWon.get() && !cm.isTurnActive()) {
+      // 直连须已收到对端帧才算数：打洞判胜只是"发过包"，不是"通了"
+      if (cm.connectionWon.get() && !cm.isTurnActive() && directConfirmed(cm, from)) {
          VoxLinkMod.LOGGER.info("[Turn] host already connected directly, ignore turn_alloc from {}", from);
          cm.sendTurnNack(state, from, "direct_won");
          return;
@@ -226,9 +227,17 @@ public final class TurnCarrier {
           icu.wuhui.voxlink.ui.UiLogBus.push(1, "voxlink.logui.success");
       });
    }
+   /** 该对端直连已证实：直连传输收到过对端合法帧。 */
+   static boolean directConfirmed(ConnectionManager cm, String from) {
+      if (from == null) {
+         return false;
+      }
+      ReliableUdpTransport t = cm.activeUdpTransports.get(from);
+      return t != null && t.isPeerConfirmed();
+   }
    static void handleStdTurnAlloc(ConnectionManager cm, RoomManager.RoomState state, String from, JsonObject data) {
       // 边缘情况：guest 点中继期间直连恰好打通——同自定义协议语义，静默忽略+nack
-      if (cm.connectionWon.get() && !cm.isTurnActive()) {
+      if (cm.connectionWon.get() && !cm.isTurnActive() && directConfirmed(cm, from)) {
          VoxLinkMod.LOGGER.info("[Turn] host already connected directly, ignore stdTurn turn_alloc from {}", from);
          cm.sendTurnNack(state, from, "direct_won");
          return;

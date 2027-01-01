@@ -3895,6 +3895,12 @@ public void handleRelayReady(String from, JsonObject data) {
       return (this.turnSession != null || this.stdTurnSession != null) && !this.turnSwitchedToP2p;
    }
 
+   /** 直连判胜但尚未收到对端任何帧（假直连待证实）。 */
+   public boolean isDirectUnconfirmed() {
+      ReliableUdpTransport t = this.activeUdpTransports.get("joiner");
+      return t != null && !t.isPeerConfirmed();
+   }
+
    /** from 是否为本端当前 TURN 对端（guest 侧恒为 "host"，host 侧为 joiner clientId）。多房客时防误杀他人会话。 */
    public boolean isTurnPeer(String from) {
       return from != null && (this.turnSession != null || this.stdTurnSession != null) && from.equals(this.turnPeerId);
